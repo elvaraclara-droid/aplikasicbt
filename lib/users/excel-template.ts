@@ -46,6 +46,10 @@ const HEADER_ALIASES: Record<string, string> = {
   class_code: "class_code",
   kode_kelas: "class_code",
   kelas: "class_code",
+  nama_kelas: "class_code",
+  rombel: "class_code",
+  kelas_siswa: "class_code",
+  class: "class_code",
   gender: "gender",
   jenis_kelamin: "gender",
   jk: "gender",
@@ -109,6 +113,36 @@ export function validateCustomImportPassword(
     return { valid: false, error: "Password terlalu panjang (maks. 128 karakter)" };
   }
   return { valid: true };
+}
+
+/**
+ * Collapses repeated spaces and uppercases a class code/name for exact lookup.
+ */
+export function normalizeClassLookupKey(raw: string): string {
+  return raw.trim().replace(/\s+/g, " ").toUpperCase();
+}
+
+/**
+ * Removes whitespace and common separators (`-`, `_`, `.`, `/`) so variants like
+ * `XII-1` or `XII.1` still match an existing `XII 1` class.
+ */
+export function normalizeClassCompactKey(raw: string): string {
+  return raw.trim().toUpperCase().replace(/[\s\-_./]+/g, "");
+}
+
+/**
+ * Infers `grade_level` (max 16 chars) when auto-creating a class from Excel `class_code`.
+ */
+export function inferGradeLevelFromClassName(raw: string): string {
+  const clean = normalizeClassLookupKey(raw);
+  if (!clean) return "UMUM";
+
+  const match = clean.match(/^(XII|XI|X|VIII|VII|IX|12|11|10|9|8|7|6|5|4|3|2|1)(?:$|[\s\-_./A-Z0-9])/);
+  if (match) {
+    return match[1].slice(0, 16);
+  }
+
+  return clean.split(/[\s\-_./]+/)[0].slice(0, 16) || "UMUM";
 }
 
 /**
@@ -352,7 +386,7 @@ export async function buildAccountImportTemplateBuffer(
       "Isi password minimal 6 karakter jika ingin langsung dipakai saat login (tanpa wajib ganti password). Kosongkan bila ingin sistem membuatkan password acak otomatis.",
     ],
     ["4. Kolom full_name", "Nama lengkap pengguna (wajib diisi)."],
-    ["5. Khusus Siswa", "Kolom nis wajib diisi. Kolom class_code & nisn opsional sesuai kode kelas di bawah."],
+    ["5. Khusus Siswa", "Kolom nis wajib diisi. Jika kelas pada kolom class_code belum ada di menu Sekolah, sistem akan membuatkan kelas tersebut secara otomatis saat import."],
     ["6. Khusus Guru", "Kolom nip & subject_code opsional (bisa beberapa kode mapel dipisah koma, misal: MTK-X, MAT-XI)."],
     ["7. Khusus Pengawas", "Cukup isi role=pengawas, username, password (opsional), dan full_name."],
   ];

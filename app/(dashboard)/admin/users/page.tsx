@@ -1,8 +1,19 @@
 "use client";
 
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
-import { Download, FileSpreadsheet, KeyRound, Loader2, Plus, Search, Upload, X } from "lucide-react";
+import {
+  AlertTriangle,
+  Download,
+  FileSpreadsheet,
+  KeyRound,
+  Loader2,
+  Plus,
+  Search,
+  Trash2,
+  Upload,
+  X,
+} from "lucide-react";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input, Label, SelectNative } from "@/components/ui/input";
@@ -18,12 +29,14 @@ import type {
 interface ImportResultSummary {
   createdCount: number;
   skippedCount: number;
+  autoCreatedClasses?: string[];
   created: Array<{
     role: "student" | "teacher" | "supervisor";
     username: string;
     full_name: string;
     nis?: string;
     nip?: string;
+    class_name?: string;
     temporaryPassword: string;
     passwordSource: "excel" | "auto";
     mustChangePassword: boolean;
@@ -33,6 +46,15 @@ interface ImportResultSummary {
     username: string;
     reason: string;
   }>;
+}
+
+interface DeleteDialogState {
+  profileIds: string[];
+  label: string;
+  requiresForce: boolean;
+  attemptsCount: number;
+  studentsWithHistoryCount: number;
+  errorMessage?: string;
 }
 
 const IMPORT_ROLE_LABELS: Record<"student" | "teacher" | "supervisor", string> = {
@@ -66,7 +88,13 @@ export default function SchoolUsersManagementPage() {
 
   // Import state
   const [importing, setImporting] = useState(false);
+  const importingRef = useRef(false);
   const [importSummary, setImportSummary] = useState<ImportResultSummary | null>(null);
+
+  // Student deletion & selection state
+  const [selectedStudentIds, setSelectedStudentIds] = useState<string[]>([]);
+  const [deleteDialog, setDeleteDialog] = useState<DeleteDialogState | null>(null);
+  const [deleting, setDeleting] = useState(false);
 
   const loadUsers = useCallback(async () => {
     try {
@@ -76,11 +104,16 @@ export default function SchoolUsersManagementPage() {
         fetch("/api/admin/academic"),
       ]);
       const [uData, aData] = await Promise.all([uRes.json(), aRes.json()]);
-      setStudents(uData.students || []);
+      const nextStudents: StudentListRow[] = uData.students || [];
+      setStudents(nextStudents);
       setTeachers(uData.teachers || []);
       setSupervisors(uData.supervisors || []);
       setClasses(aData.classes || []);
       setSubjects(aData.subjects || []);
+      const validIds = new Set(
+        nextStudents.map((s) => s.profiles?.id).filter((id): id is string => Boolean(id))
+      );
+      setSelectedStudentIds((prev) => prev.filter((id) => validIds.has(id)));
     } finally {
       setLoading(false);
     }
@@ -157,7 +190,11 @@ export default function SchoolUsersManagementPage() {
 
   async function handleAccountImport(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
-    if (!file) return;
+    if (!file || importingRef.current) {
+      e.target.value = "";
+      return;
+    }
+    importingRef.current = true;
     setImporting(true);
     try {
       const fd = new FormData();
@@ -177,6 +214,7 @@ export default function SchoolUsersManagementPage() {
       );
       loadUsers();
     } finally {
+      importingRef.current = false;
       setImporting(false);
       e.target.value = "";
     }
@@ -190,6 +228,7 @@ export default function SchoolUsersManagementPage() {
       "full_name",
       "nis",
       "nip",
+      "kelas",
       "password",
       "sumber_password",
       "status_login",
@@ -203,6 +242,7 @@ export default function SchoolUsersManagementPage() {
           row.full_name,
           row.nis || "",
           row.nip || "",
+          row.class_name || "",
           row.temporaryPassword,
           row.passwordSource === "excel" ? "Dari Excel" : "Acak (Sistem)",
           row.mustChangePassword ? "Wajib Ganti Saat Login" : "Langsung Login",
@@ -220,6 +260,99 @@ export default function SchoolUsersManagementPage() {
     a.click();
     document.body.removeChild(a);
     URL.revokeObjectURL(url);
+  }
+
+  const visibleStudentProfileIds = students
+    .map((s) => s.profiles?.id)
+    .filter((id): id is string => Boolean(id));
+  const selectedStudentSet = new Set(selectedStudentIds);
+  const allVisibleSelected =
+    visibleStudentProfileIds.length > 0 &&
+    visibleStudentProfileIds.every((id) => selectedStudentSet.has(id));
+  const classlessStudentProfileIds = students
+    .filter((s) => !s.classes?.name && s.profiles?.id)
+    .map((s) => s.profiles.id);
+
+  function toggleStudentSelection(profileId: string) {
+    setSelectedStudentIds((prev) =>
+      prev.includes(profileId) ? prev.filter((id) => id !== profileId) : [...prev, profileId]
+    );
+  }
+
+  function toggleAllVisibleStudents() {
+    if (allVisibleSelected) {
+      const visibleSet = new Set(visibleStudentProfileIds);
+      setSelectedStudentIds((prev) => prev.filter((id) => !visibleSet.has(id)));
+    } else {
+      setSelectedStudentIds((prev) => [...new Set([...prev, ...visibleStudentProfileIds])]);
+    }
+  }
+
+  function openSingleDeleteDialog(student: StudentListRow) {
+    const profileId = student.profiles?.id;
+    if (!profileId) return;
+    setDeleteDialog({
+      profileIds: [profileId],
+      label: `${student.profiles.full_name} (@${student.profiles.username}, NIS ${student.nis})`,
+      requiresForce: false,
+      attemptsCount: 0,
+      studentsWithHistoryCount: 0,
+    });
+  }
+
+  function openBulkDeleteDialog() {
+    if (selectedStudentIds.length === 0) return;
+    setDeleteDialog({
+      profileIds: selectedStudentIds.slice(0, 200),
+      label: `${Math.min(selectedStudentIds.length, 200)} akun siswa terpilih`,
+      requiresForce: false,
+      attemptsCount: 0,
+      studentsWithHistoryCount: 0,
+    });
+  }
+
+  async function confirmDeleteStudents(force: boolean) {
+    if (!deleteDialog || deleting) return;
+    setDeleting(true);
+    try {
+      const res = await fetch("/api/admin/users", {
+        method: "DELETE",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          profileIds: deleteDialog.profileIds,
+          force,
+        }),
+      });
+      const data = await res.json();
+
+      if (res.status === 409 && data.requiresForce) {
+        setDeleteDialog((prev) =>
+          prev
+            ? {
+                ...prev,
+                requiresForce: true,
+                attemptsCount: data.attemptsCount || 0,
+                studentsWithHistoryCount: data.studentsWithHistoryCount || 0,
+                errorMessage: data.error,
+              }
+            : null
+        );
+        return;
+      }
+
+      if (!res.ok) {
+        toast.error(data.error || "Gagal menghapus akun siswa");
+        return;
+      }
+
+      const deletedSet = new Set<string>(data.deletedProfileIds || deleteDialog.profileIds);
+      setSelectedStudentIds((prev) => prev.filter((id) => !deletedSet.has(id)));
+      setDeleteDialog(null);
+      toast.success(`${data.deletedCount ?? deletedSet.size} akun siswa berhasil dihapus.`);
+      loadUsers();
+    } finally {
+      setDeleting(false);
+    }
   }
 
   if (loading) {
@@ -311,6 +444,14 @@ export default function SchoolUsersManagementPage() {
             </div>
           </CardHeader>
           <CardContent className="space-y-4">
+            {importSummary.autoCreatedClasses && importSummary.autoCreatedClasses.length > 0 && (
+              <div className="rounded-lg border border-blue-200 bg-blue-50 px-3 py-2 text-xs text-blue-900">
+                Kelas baru dibuat otomatis dari Excel:{" "}
+                <span className="font-semibold">
+                  {importSummary.autoCreatedClasses.join(", ")}
+                </span>
+              </div>
+            )}
             {importSummary.created.length > 0 && (
               <div className="overflow-x-auto rounded-lg border border-slate-200">
                 <table className="w-full text-left text-xs">
@@ -320,6 +461,7 @@ export default function SchoolUsersManagementPage() {
                       <th className="px-3 py-2 font-semibold">Username</th>
                       <th className="px-3 py-2 font-semibold">Nama Lengkap</th>
                       <th className="px-3 py-2 font-semibold">NIS / NIP</th>
+                      <th className="px-3 py-2 font-semibold">Kelas</th>
                       <th className="px-3 py-2 font-semibold">Password</th>
                       <th className="px-3 py-2 font-semibold">Status Login</th>
                     </tr>
@@ -338,6 +480,9 @@ export default function SchoolUsersManagementPage() {
                         <td className="px-3 py-2 text-slate-800">{row.full_name}</td>
                         <td className="px-3 py-2 text-slate-600">
                           {row.nis || row.nip || "-"}
+                        </td>
+                        <td className="px-3 py-2 text-slate-700">
+                          {row.class_name || "-"}
                         </td>
                         <td className="px-3 py-2">
                           <code className="rounded bg-slate-100 px-1.5 py-0.5 text-xs font-semibold">
@@ -479,13 +624,60 @@ export default function SchoolUsersManagementPage() {
       {/* Students Table */}
       <Card>
         <CardHeader>
-          <CardTitle>Daftar Siswa ({students.length})</CardTitle>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <CardTitle>Daftar Siswa ({students.length})</CardTitle>
+            <div className="flex flex-wrap items-center gap-2">
+              {classlessStudentProfileIds.length > 0 && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={() => setSelectedStudentIds(classlessStudentProfileIds)}
+                >
+                  Pilih Tanpa Kelas ({classlessStudentProfileIds.length})
+                </Button>
+              )}
+              {selectedStudentIds.length > 0 && (
+                <>
+                  <span className="text-xs font-medium text-slate-600">
+                    {selectedStudentIds.length} dipilih
+                  </span>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => setSelectedStudentIds([])}
+                  >
+                    Batal Pilih
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="destructive"
+                    onClick={openBulkDeleteDialog}
+                  >
+                    <Trash2 className="h-3.5 w-3.5" /> Hapus Terpilih (
+                    {Math.min(selectedStudentIds.length, 200)})
+                  </Button>
+                </>
+              )}
+            </div>
+          </div>
         </CardHeader>
         <CardContent>
           <div className="overflow-x-auto">
             <table className="w-full text-left text-xs sm:text-sm">
               <thead className="border-b bg-slate-50 text-xs text-slate-600 uppercase">
                 <tr>
+                  <th className="w-10 p-3">
+                    <input
+                      type="checkbox"
+                      aria-label="Pilih semua siswa"
+                      checked={allVisibleSelected}
+                      onChange={toggleAllVisibleStudents}
+                      className="h-4 w-4 rounded border-slate-300"
+                    />
+                  </th>
                   <th className="p-3">NIS</th>
                   <th className="p-3">Nama & Username</th>
                   <th className="p-3">Kelas</th>
@@ -494,44 +686,138 @@ export default function SchoolUsersManagementPage() {
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-200">
-                {students.map((s) => (
-                  <tr key={s.id}>
-                    <td className="p-3 font-mono">{s.nis}</td>
-                    <td className="p-3">
-                      <p className="font-semibold">{s.profiles?.full_name}</p>
-                      <p className="text-xs text-slate-500">@{s.profiles?.username}</p>
-                    </td>
-                    <td className="p-3">{s.classes?.name || "-"}</td>
-                    <td className="p-3">
-                      <Badge variant={s.profiles?.is_active ? "success" : "default"}>
-                        {s.profiles?.is_active ? "Aktif" : "Nonaktif"}
-                      </Badge>
-                    </td>
-                    <td className="space-x-2 p-3 text-right">
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        onClick={() => handleResetPassword(s.profiles.id)}
-                      >
-                        <KeyRound className="h-3.5 w-3.5" /> Reset Password
-                      </Button>
-                      <Button
-                        size="sm"
-                        variant="ghost"
-                        onClick={() =>
-                          handleToggleActive(s.profiles.id, s.profiles.is_active)
-                        }
-                      >
-                        {s.profiles?.is_active ? "Nonaktifkan" : "Aktifkan"}
-                      </Button>
-                    </td>
-                  </tr>
-                ))}
+                {students.map((s) => {
+                  const profileId = s.profiles?.id;
+                  const isChecked = Boolean(profileId && selectedStudentSet.has(profileId));
+                  return (
+                    <tr key={s.id} className={isChecked ? "bg-rose-50/40" : undefined}>
+                      <td className="p-3">
+                        <input
+                          type="checkbox"
+                          aria-label={`Pilih ${s.profiles?.full_name || s.nis}`}
+                          checked={isChecked}
+                          disabled={!profileId}
+                          onChange={() => profileId && toggleStudentSelection(profileId)}
+                          className="h-4 w-4 rounded border-slate-300"
+                        />
+                      </td>
+                      <td className="p-3 font-mono">{s.nis}</td>
+                      <td className="p-3">
+                        <p className="font-semibold">{s.profiles?.full_name}</p>
+                        <p className="text-xs text-slate-500">@{s.profiles?.username}</p>
+                      </td>
+                      <td className="p-3">{s.classes?.name || "-"}</td>
+                      <td className="p-3">
+                        <Badge variant={s.profiles?.is_active ? "success" : "default"}>
+                          {s.profiles?.is_active ? "Aktif" : "Nonaktif"}
+                        </Badge>
+                      </td>
+                      <td className="space-x-2 p-3 text-right whitespace-nowrap">
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          onClick={() => handleResetPassword(s.profiles.id)}
+                        >
+                          <KeyRound className="h-3.5 w-3.5" /> Reset Password
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          onClick={() =>
+                            handleToggleActive(s.profiles.id, s.profiles.is_active)
+                          }
+                        >
+                          {s.profiles?.is_active ? "Nonaktifkan" : "Aktifkan"}
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="destructive"
+                          onClick={() => openSingleDeleteDialog(s)}
+                        >
+                          <Trash2 className="h-3.5 w-3.5" /> Hapus
+                        </Button>
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
         </CardContent>
       </Card>
+
+      {deleteDialog && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="delete-student-dialog-title"
+        >
+          <div className="w-full max-w-md rounded-xl border border-slate-200 bg-white p-6 shadow-xl">
+            <div className="flex items-start gap-3">
+              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-rose-100 text-rose-700">
+                <AlertTriangle className="h-5 w-5" />
+              </div>
+              <div className="space-y-1">
+                <h2
+                  id="delete-student-dialog-title"
+                  className="text-base font-bold text-slate-900"
+                >
+                  {deleteDialog.requiresForce
+                    ? "Konfirmasi Hapus Permanen Beserta Riwayat Ujian"
+                    : "Hapus Akun Siswa?"}
+                </h2>
+                <p className="text-sm text-slate-600">
+                  Target: <span className="font-semibold text-slate-900">{deleteDialog.label}</span>
+                </p>
+              </div>
+            </div>
+
+            {deleteDialog.requiresForce ? (
+              <div className="mt-4 rounded-lg border border-rose-200 bg-rose-50 p-3 text-xs text-rose-900">
+                <p className="font-semibold">Peringatan Data Ujian:</p>
+                <p className="mt-1">
+                  {deleteDialog.errorMessage ||
+                    `${deleteDialog.studentsWithHistoryCount} siswa sudah memiliki ${deleteDialog.attemptsCount} riwayat pengerjaan ujian. Menghapus permanen akan ikut menghapus seluruh jawaban dan nilainya.`}
+                </p>
+              </div>
+            ) : (
+              <p className="mt-4 text-xs text-slate-500">
+                Akun login, profil, dan data siswa akan dihapus permanen dan tidak bisa login lagi.
+              </p>
+            )}
+
+            <div className="mt-6 flex justify-end gap-2">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={deleting}
+                onClick={() => setDeleteDialog(null)}
+              >
+                Batal
+              </Button>
+              <Button
+                type="button"
+                variant="destructive"
+                size="sm"
+                disabled={deleting}
+                onClick={() => confirmDeleteStudents(deleteDialog.requiresForce)}
+              >
+                {deleting ? (
+                  <>
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" /> Menghapus...
+                  </>
+                ) : deleteDialog.requiresForce ? (
+                  "Ya, Hapus Permanen & Nilai Ujian"
+                ) : (
+                  "Ya, Hapus Akun Siswa"
+                )}
+              </Button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Teachers & Supervisors */}
       <div className="grid gap-6 lg:grid-cols-2">

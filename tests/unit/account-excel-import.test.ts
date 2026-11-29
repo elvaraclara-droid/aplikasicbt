@@ -2,6 +2,9 @@ import { describe, expect, it } from "vitest";
 import ExcelJS from "exceljs";
 import {
   buildAccountImportTemplateBuffer,
+  inferGradeLevelFromClassName,
+  normalizeClassCompactKey,
+  normalizeClassLookupKey,
   normalizeImportGender,
   normalizeImportRole,
   parseAccountsFromCsv,
@@ -91,5 +94,28 @@ describe("Excel Multi-Role Account Template & Import Parser", () => {
       password: "Pass2026",
       gender: "P",
     });
+  });
+
+  it("normalizes class labels, aliases, and infers grade levels accurately", () => {
+    expect(normalizeClassLookupKey("  xii   ipa  1 ")).toBe("XII IPA 1");
+    expect(normalizeClassCompactKey("XII-1")).toBe("XII1");
+    expect(normalizeClassCompactKey("XII 1")).toBe("XII1");
+    expect(normalizeClassCompactKey("X-IPA.2")).toBe("XIPA2");
+
+    expect(inferGradeLevelFromClassName("XII 1")).toBe("XII");
+    expect(inferGradeLevelFromClassName("XI IPA 2")).toBe("XI");
+    expect(inferGradeLevelFromClassName("X-MIPA-1")).toBe("X");
+    expect(inferGradeLevelFromClassName("IX A")).toBe("IX");
+    expect(inferGradeLevelFromClassName("VIII-B")).toBe("VIII");
+    expect(inferGradeLevelFromClassName("12 IPS 3")).toBe("12");
+    expect(inferGradeLevelFromClassName("10A")).toBe("10");
+
+    const csv = [
+      "username,full_name,nis,Nama Kelas,password",
+      "20260999,Nabila Putri,20260999,XII 2,Pass1234",
+    ].join("\n");
+    const parsed = parseAccountsFromCsv(csv);
+    expect(parsed).toHaveLength(1);
+    expect(parsed[0].class_code).toBe("XII 2");
   });
 });

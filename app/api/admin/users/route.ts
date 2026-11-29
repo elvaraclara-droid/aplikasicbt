@@ -4,6 +4,10 @@ import crypto from "crypto";
 import { requireRoleApi } from "@/lib/auth/session";
 import { createSupabaseAdminClient } from "@/lib/supabase/admin";
 import { recordAuditLog } from "@/lib/security/audit";
+import {
+  deleteSchoolStudents,
+  MAX_STUDENTS_PER_DELETE_BATCH,
+} from "@/lib/users/delete-students";
 
 export async function GET(request: NextRequest) {
   const auth = await requireRoleApi(["school_admin", "super_admin", "teacher"]);
@@ -377,4 +381,72 @@ export async function PATCH(request: NextRequest) {
   }
 
   return NextResponse.json({ error: "Aksi tidak valid" }, { status: 400 });
+}
+
+const deleteStudentsSchema = z.object({
+  profileIds: z.array(z.string().uuid()).min(1).max(MAX_STUDENTS_PER_DELETE_BATCH),
+  force: z.boolean().optional().default(false),
+});
+
+/**
+ * Permanently deletes one or more student accounts belonging to the authenticated school.
+ */
+export async function DELETE(request: NextRequest) {
+  const auth = await requireRoleApi(["school_admin", "super_admin"]);
+  if (!auth.ok) return auth.response;
+
+  const schoolId = auth.ctx.profile.school_id;
+  if (!schoolId) {
+    return NextResponse.json({ error: "Admin harus terikat ke sekolah" }, { status: 400 });
+  }
+
+  const body = await request.json().catch(() => null);
+  const queryProfileId = request.nextUrl.searchParams.get("profileId");
+
+  const normalizedInput =
+    body && typeof body === "object"
+      ? {
+          profileIds: Array.isArray((body as { profileIds?: unknown }).profileIds)
+            ? (body as { profileIds: unknown[] }).profileIds
+            : typeof (body as { profileId?: unknown }).profileId === "string"
+              ? [(body as { profileId: string }).profileId]
+              : [],
+          force: Boolean((body as { force?: unknown }).force),
+        }
+      : {
+          profileIds: queryProfileId ? [queryProfileId] : [],
+          force: request.nextUrl.searchParams.get("force") === "true",
+        };
+
+  const parsed = deleteStudentsSchema.safeParse(normalizedInput);
+  if (!parsed.success) {
+    return NextResponse.json(
+      { error: "Pilih minimal 1 akun siswa yang valid untuk dihapus." },
+      { status: 400 }
+    );
+  }
+
+  const admin = createSupabaseAdminClient();
+  const result = await deleteSchoolStudents({
+    admin,
+    schoolId,
+    actorId: auth.ctx.userId,
+    actorRole: auth.ctx.profile.role,
+    profileIds: parsed.data.profileIds,
+    force: parsed.data.force,
+  });
+
+  if (!result.ok) {
+    return NextResponse.json(
+      {
+        error: result.error,
+        requiresForce: result.requiresForce ?? false,
+        attemptsCount: result.attemptsCount ?? 0,
+        studentsWithHistoryCount: result.studentsWithHistoryCount ?? 0,
+      },
+      { status: result.status }
+    );
+  }
+
+  return NextResponse.json(result);
 }

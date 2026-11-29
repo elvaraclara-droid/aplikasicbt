@@ -9,6 +9,9 @@ import type { UserRole } from "@/types/database";
 import {
   ACCOUNT_IMPORT_USERNAME_REGEX,
   type ImportableAccountRole,
+  inferGradeLevelFromClassName,
+  normalizeClassCompactKey,
+  normalizeClassLookupKey,
   type ParsedAccountImportRow,
   parseAccountsFromCsv,
   parseAccountsFromXlsx,
@@ -21,6 +24,7 @@ export interface ImportedAccountResultRow {
   full_name: string;
   nis?: string;
   nip?: string;
+  class_name?: string;
   temporaryPassword: string;
   passwordSource: "excel" | "auto";
   mustChangePassword: boolean;
@@ -35,6 +39,7 @@ export interface SkippedAccountResultRow {
 export interface BulkAccountImportSummary {
   createdCount: number;
   skippedCount: number;
+  autoCreatedClasses: string[];
   created: ImportedAccountResultRow[];
   skipped: SkippedAccountResultRow[];
 }
@@ -82,11 +87,92 @@ export async function importSchoolAccountsFromFile(params: {
       .eq("school_id", params.schoolId),
   ]);
 
-  const classLookup = new Map<string, string>();
+  type ClassEntry = { id: string; label: string };
+  const exactClassLookup = new Map<string, ClassEntry>();
+  const compactClassLookup = new Map<string, ClassEntry | null>();
+  const registerClassEntry = (id: string, code: string | null, name: string | null) => {
+    const label = String(name || code || "").trim();
+    const entry: ClassEntry = { id, label };
+    for (const candidate of [code, name]) {
+      if (!candidate) continue;
+      const exactKey = normalizeClassLookupKey(String(candidate));
+      if (exactKey && !exactClassLookup.has(exactKey)) {
+        exactClassLookup.set(exactKey, entry);
+      }
+      const compactKey = normalizeClassCompactKey(String(candidate));
+      if (compactKey) {
+        const prev = compactClassLookup.get(compactKey);
+        if (prev === undefined) {
+          compactClassLookup.set(compactKey, entry);
+        } else if (prev !== null && prev.id !== id) {
+          // Avoid picking ambiguously if two distinct classes normalize to the same compact key
+          compactClassLookup.set(compactKey, null);
+        }
+      }
+    }
+  };
+
   for (const c of schoolClasses || []) {
-    if (c.code) classLookup.set(String(c.code).trim().toUpperCase(), c.id);
-    if (c.name) classLookup.set(String(c.name).trim().toUpperCase(), c.id);
+    registerClassEntry(c.id, c.code, c.name);
   }
+
+  const autoCreatedClasses: string[] = [];
+  const resolveOrCreateStudentClass = async (
+    rawClassCode: string | undefined
+  ): Promise<{ classId: string | null; className?: string }> => {
+    const displayLabel = rawClassCode ? rawClassCode.trim().replace(/\s+/g, " ") : "";
+    if (!displayLabel) return { classId: null };
+
+    const exactHit = exactClassLookup.get(normalizeClassLookupKey(displayLabel));
+    if (exactHit) return { classId: exactHit.id, className: exactHit.label };
+
+    const compactHit = compactClassLookup.get(normalizeClassCompactKey(displayLabel));
+    if (compactHit) return { classId: compactHit.id, className: compactHit.label };
+
+    const newCode = normalizeClassLookupKey(displayLabel).slice(0, 32);
+    const gradeLevel = inferGradeLevelFromClassName(displayLabel);
+
+    const { data: insertedClass, error: insertClassErr } = await params.admin
+      .from("classes")
+      .insert({
+        school_id: params.schoolId,
+        code: newCode,
+        name: displayLabel,
+        grade_level: gradeLevel,
+        status: "active",
+        created_by: params.actorId,
+        updated_by: params.actorId,
+      })
+      .select("id, code, name")
+      .single();
+
+    if (insertedClass && !insertClassErr) {
+      registerClassEntry(insertedClass.id, insertedClass.code, insertedClass.name);
+      autoCreatedClasses.push(insertedClass.name || displayLabel);
+      return {
+        classId: insertedClass.id,
+        className: insertedClass.name || displayLabel,
+      };
+    }
+
+    // Fallback query in case of concurrent insert or code conflict
+    const { data: existingClass } = await params.admin
+      .from("classes")
+      .select("id, code, name")
+      .eq("school_id", params.schoolId)
+      .eq("code", newCode)
+      .maybeSingle();
+
+    if (existingClass) {
+      registerClassEntry(existingClass.id, existingClass.code, existingClass.name);
+      return {
+        classId: existingClass.id,
+        className: existingClass.name || displayLabel,
+      };
+    }
+
+    return { classId: null };
+  };
 
   const subjectLookup = new Map<string, string>();
   for (const s of schoolSubjects || []) {
@@ -234,15 +320,16 @@ export async function importSchoolAccountsFromFile(params: {
       continue;
     }
 
+    let studentClassName: string | undefined;
+
     if (row.role === "student") {
-      const classId = row.class_code
-        ? classLookup.get(row.class_code.trim().toUpperCase()) ?? null
-        : null;
+      const resolvedClass = await resolveOrCreateStudentClass(row.class_code);
+      studentClassName = resolvedClass.className;
 
       const { error: stuErr } = await params.admin.from("students").insert({
         school_id: params.schoolId,
         profile_id: authUser.user.id,
-        class_id: classId,
+        class_id: resolvedClass.classId,
         nis: row.nis!,
         nisn: row.nisn || null,
         gender: row.gender,
@@ -308,6 +395,7 @@ export async function importSchoolAccountsFromFile(params: {
       full_name: row.full_name.trim(),
       nis: row.nis,
       nip: row.nip,
+      class_name: studentClassName,
       temporaryPassword: assignedPassword,
       passwordSource: hasCustomPassword ? "excel" : "auto",
       mustChangePassword,
@@ -323,6 +411,7 @@ export async function importSchoolAccountsFromFile(params: {
     metadata: {
       created_count: created.length,
       skipped_count: skipped.length,
+      auto_created_classes_count: autoCreatedClasses.length,
       custom_password_count: created.filter((c) => c.passwordSource === "excel").length,
       student_count: created.filter((c) => c.role === "student").length,
       teacher_count: created.filter((c) => c.role === "teacher").length,
@@ -333,6 +422,7 @@ export async function importSchoolAccountsFromFile(params: {
   return {
     createdCount: created.length,
     skippedCount: skipped.length,
+    autoCreatedClasses,
     created,
     skipped,
   };
