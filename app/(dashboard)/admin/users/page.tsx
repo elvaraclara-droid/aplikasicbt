@@ -2,7 +2,7 @@
 
 import React, { useCallback, useEffect, useState } from "react";
 import { toast } from "sonner";
-import { Download, KeyRound, Loader2, Plus, Search, Upload } from "lucide-react";
+import { Download, FileSpreadsheet, KeyRound, Loader2, Plus, Search, Upload, X } from "lucide-react";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input, Label, SelectNative } from "@/components/ui/input";
@@ -14,6 +14,37 @@ import type {
   SupervisorListRow,
   TeacherListRow,
 } from "@/types/views";
+
+interface ImportResultSummary {
+  createdCount: number;
+  skippedCount: number;
+  created: Array<{
+    role: "student" | "teacher" | "supervisor";
+    username: string;
+    full_name: string;
+    nis?: string;
+    nip?: string;
+    temporaryPassword: string;
+    passwordSource: "excel" | "auto";
+    mustChangePassword: boolean;
+  }>;
+  skipped: Array<{
+    rowNumber: number;
+    username: string;
+    reason: string;
+  }>;
+}
+
+const IMPORT_ROLE_LABELS: Record<"student" | "teacher" | "supervisor", string> = {
+  student: "Siswa",
+  teacher: "Guru",
+  supervisor: "Pengawas",
+};
+
+function sanitizeCsvField(val: string): string {
+  const safe = /^[=+\-@\t\r]/.test(val) ? `'${val}` : val;
+  return `"${safe.replace(/"/g, '""')}"`;
+}
 
 export default function SchoolUsersManagementPage() {
   const [loading, setLoading] = useState(true);
@@ -35,6 +66,7 @@ export default function SchoolUsersManagementPage() {
 
   // Import state
   const [importing, setImporting] = useState(false);
+  const [importSummary, setImportSummary] = useState<ImportResultSummary | null>(null);
 
   const loadUsers = useCallback(async () => {
     try {
@@ -123,14 +155,14 @@ export default function SchoolUsersManagementPage() {
     toast.success("Password sementara baru telah dibuat.");
   }
 
-  async function handleStudentImport(e: React.ChangeEvent<HTMLInputElement>) {
+  async function handleAccountImport(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
     if (!file) return;
     setImporting(true);
     try {
       const fd = new FormData();
       fd.append("file", file);
-      const res = await fetch("/api/admin/students/import", {
+      const res = await fetch("/api/admin/users/import", {
         method: "POST",
         body: fd,
       });
@@ -139,6 +171,7 @@ export default function SchoolUsersManagementPage() {
         toast.error(data.error || "Import gagal");
         return;
       }
+      setImportSummary(data as ImportResultSummary);
       toast.success(
         `Import selesai: ${data.createdCount} dibuat, ${data.skippedCount} dilewati.`
       );
@@ -147,6 +180,46 @@ export default function SchoolUsersManagementPage() {
       setImporting(false);
       e.target.value = "";
     }
+  }
+
+  function handleDownloadImportSummaryCsv() {
+    if (!importSummary || importSummary.created.length === 0) return;
+    const headers = [
+      "role",
+      "username",
+      "full_name",
+      "nis",
+      "nip",
+      "password",
+      "sumber_password",
+      "status_login",
+    ];
+    const lines = [
+      headers.map((h) => sanitizeCsvField(h)).join(","),
+      ...importSummary.created.map((row) =>
+        [
+          IMPORT_ROLE_LABELS[row.role] || row.role,
+          row.username,
+          row.full_name,
+          row.nis || "",
+          row.nip || "",
+          row.temporaryPassword,
+          row.passwordSource === "excel" ? "Dari Excel" : "Acak (Sistem)",
+          row.mustChangePassword ? "Wajib Ganti Saat Login" : "Langsung Login",
+        ]
+          .map((cell) => sanitizeCsvField(String(cell)))
+          .join(",")
+      ),
+    ];
+    const blob = new Blob([lines.join("\n")], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "hasil-import-akun.csv";
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
   }
 
   if (loading) {
@@ -164,10 +237,15 @@ export default function SchoolUsersManagementPage() {
         <div>
           <h1 className="text-2xl font-bold text-slate-900">Kelola Siswa, Guru & Pengawas</h1>
           <p className="text-sm text-slate-500">
-            Import CSV/Excel, aktivasi akun, reset password aman, dan penugasan guru mata pelajaran.
+            Download template Excel multi-role (Siswa, Guru, Pengawas) beserta kolom password, import akun massal, dan penugasan guru mata pelajaran.
           </p>
         </div>
         <div className="flex flex-wrap gap-2">
+          <a href="/api/admin/users/template">
+            <Button variant="outline" size="sm">
+              <FileSpreadsheet className="h-4 w-4" /> Download Template Excel
+            </Button>
+          </a>
           <a href="/api/admin/students/export?format=csv">
             <Button variant="outline" size="sm">
               <Download className="h-4 w-4" /> Export CSV
@@ -180,12 +258,12 @@ export default function SchoolUsersManagementPage() {
           </a>
           <label className="inline-flex cursor-pointer items-center gap-2 rounded-lg bg-blue-900 px-3 py-2 text-xs font-medium text-white hover:bg-blue-800">
             <Upload className="h-4 w-4" />
-            {importing ? "Mengimpor..." : "Import Siswa (.csv / .xlsx)"}
+            {importing ? "Mengimpor..." : "Import Akun (.xlsx / .csv)"}
             <input
               type="file"
-              accept=".csv,.xlsx"
+              accept=".xlsx,.csv"
               className="hidden"
-              onChange={handleStudentImport}
+              onChange={handleAccountImport}
               disabled={importing}
             />
           </label>
@@ -196,6 +274,107 @@ export default function SchoolUsersManagementPage() {
         <div className="rounded-xl border border-amber-300 bg-amber-50 p-4 text-sm font-semibold text-amber-950">
           {tempPasswordAlert}
         </div>
+      )}
+
+      {importSummary && (
+        <Card className="border-blue-200">
+          <CardHeader>
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <CardTitle>Hasil Import Akun</CardTitle>
+                <CardDescription>
+                  {importSummary.createdCount} akun berhasil dibuat, {importSummary.skippedCount}{" "}
+                  baris dilewati. Password yang diisi di Excel langsung aktif dipakai saat login.
+                </CardDescription>
+              </div>
+              <div className="flex items-center gap-2">
+                {importSummary.created.length > 0 && (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={handleDownloadImportSummaryCsv}
+                  >
+                    <Download className="h-4 w-4" /> Download Hasil (.csv)
+                  </Button>
+                )}
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => setImportSummary(null)}
+                  aria-label="Tutup ringkasan import"
+                >
+                  <X className="h-4 w-4" />
+                </Button>
+              </div>
+            </div>
+          </CardHeader>
+          <CardContent className="space-y-4">
+            {importSummary.created.length > 0 && (
+              <div className="overflow-x-auto rounded-lg border border-slate-200">
+                <table className="w-full text-left text-xs">
+                  <thead className="bg-slate-50 text-slate-600">
+                    <tr>
+                      <th className="px-3 py-2 font-semibold">Role</th>
+                      <th className="px-3 py-2 font-semibold">Username</th>
+                      <th className="px-3 py-2 font-semibold">Nama Lengkap</th>
+                      <th className="px-3 py-2 font-semibold">NIS / NIP</th>
+                      <th className="px-3 py-2 font-semibold">Password</th>
+                      <th className="px-3 py-2 font-semibold">Status Login</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {importSummary.created.map((row) => (
+                      <tr key={`${row.role}-${row.username}`}>
+                        <td className="px-3 py-2 font-medium text-slate-700">
+                          {IMPORT_ROLE_LABELS[row.role] || row.role}
+                        </td>
+                        <td className="px-3 py-2">
+                          <code className="rounded bg-slate-100 px-1.5 py-0.5 text-xs">
+                            {row.username}
+                          </code>
+                        </td>
+                        <td className="px-3 py-2 text-slate-800">{row.full_name}</td>
+                        <td className="px-3 py-2 text-slate-600">
+                          {row.nis || row.nip || "-"}
+                        </td>
+                        <td className="px-3 py-2">
+                          <code className="rounded bg-slate-100 px-1.5 py-0.5 text-xs font-semibold">
+                            {row.temporaryPassword}
+                          </code>
+                        </td>
+                        <td className="px-3 py-2">
+                          {row.passwordSource === "excel" && !row.mustChangePassword ? (
+                            <span className="inline-flex rounded-full bg-emerald-100 px-2 py-0.5 text-[11px] font-medium text-emerald-800">
+                              Dari Excel (Langsung Login)
+                            </span>
+                          ) : (
+                            <span className="inline-flex rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-medium text-amber-800">
+                              Acak (Wajib Ganti)
+                            </span>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+            {importSummary.skipped.length > 0 && (
+              <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-950">
+                <p className="mb-1.5 font-semibold">Baris dilewati ({importSummary.skipped.length}):</p>
+                <ul className="list-disc space-y-1 pl-4">
+                  {importSummary.skipped.map((s) => (
+                    <li key={`${s.rowNumber}-${s.username}`}>
+                      Baris {s.rowNumber} — {s.username || "(kosong)"}: {s.reason}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+          </CardContent>
+        </Card>
       )}
 
       <Card>
