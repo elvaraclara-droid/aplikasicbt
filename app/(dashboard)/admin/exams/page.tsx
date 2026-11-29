@@ -3,7 +3,7 @@
 import React, { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import { toast } from "sonner";
-import { Copy, KeyRound, Loader2, Printer, Shield, Ban, Eye, Clock, RefreshCw } from "lucide-react";
+import { BarChart3, Copy, Download, KeyRound, Loader2, Printer, Shield, Ban, Eye, Clock, RefreshCw } from "lucide-react";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input, Label, SelectNative } from "@/components/ui/input";
@@ -268,6 +268,16 @@ export default function AdminExamsAndTokensPage() {
                   />
                 ) : null;
               })()}
+              <Link href={`/admin/results/${selectedExamId}`}>
+                <Button size="sm" variant="outline">
+                  <BarChart3 className="h-3.5 w-3.5" /> Hasil & Nilai
+                </Button>
+              </Link>
+              <a href={`/api/results/${selectedExamId}/export?format=xlsx`}>
+                <Button size="sm" variant="outline">
+                  <Download className="h-3.5 w-3.5" /> Excel
+                </Button>
+              </a>
               <Link href={`/supervisor/monitoring/${selectedExamId}`}>
                 <Button size="sm">
                   <Eye className="h-3.5 w-3.5" /> Monitor

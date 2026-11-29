@@ -49,6 +49,13 @@ interface ActiveSessionRow {
   last_seen_at: string;
 }
 
+function isNavItemActive(pathname: string, href: string): boolean {
+  return (
+    pathname === href ||
+    (href.split("/").length > 2 && pathname.startsWith(`${href}/`))
+  );
+}
+
 export function DashboardShell({
   profile,
   schoolName,
@@ -184,7 +191,7 @@ export function DashboardShell({
 
         <nav className="flex-1 space-y-1 p-3">
           {navItems.map((item) => {
-            const active = pathname === item.href;
+            const active = isNavItemActive(pathname, item.href);
             return (
               <Link
                 key={item.href}
@@ -277,22 +284,25 @@ export function DashboardShell({
               </Button>
             </div>
             <nav className="space-y-1">
-              {navItems.map((item) => (
-                <Link
-                  key={item.href}
-                  href={item.href}
-                  onClick={() => setMobileOpen(false)}
-                  className={cn(
-                    "flex items-center gap-2 rounded-lg px-3 py-2 text-sm font-medium",
-                    pathname === item.href
-                      ? "bg-blue-50 text-blue-900"
-                      : "text-slate-600 hover:bg-slate-100"
-                  )}
-                >
-                  {item.icon}
-                  <span>{item.label}</span>
-                </Link>
-              ))}
+              {navItems.map((item) => {
+                const active = isNavItemActive(pathname, item.href);
+                return (
+                  <Link
+                    key={item.href}
+                    href={item.href}
+                    onClick={() => setMobileOpen(false)}
+                    className={cn(
+                      "flex items-center gap-2 rounded-lg px-3 py-2 text-sm font-medium",
+                      active
+                        ? "bg-blue-50 text-blue-900"
+                        : "text-slate-600 hover:bg-slate-100"
+                    )}
+                  >
+                    {item.icon}
+                    <span>{item.label}</span>
+                  </Link>
+                );
+              })}
             </nav>
           </div>
         )}

@@ -77,9 +77,12 @@ export default function SchoolAdminDashboardPage() {
             Ringkasan operasional CBT sekolah, kepesertaan ujian, dan indikator keamanan.
           </p>
         </div>
-        <div className="flex gap-2">
+        <div className="flex flex-wrap gap-2">
           <Link href="/admin/users">
             <Button variant="outline">Kelola Pengguna</Button>
+          </Link>
+          <Link href="/admin/results">
+            <Button variant="outline">Hasil Ujian</Button>
           </Link>
           <Link href="/admin/exams">
             <Button>
@@ -152,10 +155,15 @@ export default function SchoolAdminDashboardPage() {
                         {ex.face_verification_enabled ? "ON" : "OFF"}
                       </p>
                     </div>
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
                       <Badge variant={ex.status === "active" ? "success" : "primary"}>
                         {ex.status}
                       </Badge>
+                      <Link href={`/admin/results/${ex.id}`}>
+                        <Button size="sm" variant="outline">
+                          Hasil
+                        </Button>
+                      </Link>
                       <Link href={`/supervisor/monitoring/${ex.id}`}>
                         <Button size="sm" variant="outline">
                           Pantau
