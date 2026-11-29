@@ -26,3 +26,32 @@ export function AppLogo({
     />
   );
 }
+
+interface SchoolLogoProps {
+  logoUrl: string | null | undefined;
+  schoolName?: string | null;
+  className?: string;
+}
+
+/**
+ * Renders the tenant school's uploaded emblem cleanly with consistent sizing and fallback guard.
+ */
+export function SchoolLogo({
+  logoUrl,
+  schoolName,
+  className,
+}: SchoolLogoProps) {
+  if (!logoUrl) return null;
+  return (
+    // eslint-disable-next-line @next/next/no-img-element
+    <img
+      src={logoUrl}
+      alt={schoolName ? `Logo ${schoolName}` : "Logo Sekolah"}
+      draggable={false}
+      className={cn(
+        "h-9 w-9 shrink-0 rounded-lg border border-slate-200 bg-white object-contain p-0.5 select-none",
+        className
+      )}
+    />
+  );
+}

@@ -2,6 +2,7 @@ import "server-only";
 import crypto from "crypto";
 import { createSupabaseAdminClient } from "@/lib/supabase/admin";
 import { recordAuditLog } from "@/lib/security/audit";
+import { loadSchoolBranding } from "@/lib/schools/logo";
 import { gradeAttemptOnServer } from "@/services/grading.service";
 import type {
   AttemptStatus,
@@ -251,27 +252,33 @@ export async function getSanitizedExamPayload(
     throw new Error("Attempt ujian tidak ditemukan atau bukan milik Anda.");
   }
 
-  const [{ data: exam }, { data: session }, { data: examQuestions }, { data: savedAnswers }] =
-    await Promise.all([
-      admin
-        .from("exams")
-        .select("id, title, description, duration_minutes, anti_cheat_config, face_verification_enabled, status, subject_id, subjects(name)")
-        .eq("id", attempt.exam_id)
-        .single(),
-      admin
-        .from("exam_sessions")
-        .select("id, name, session_number, starts_at, ends_at")
-        .eq("id", attempt.session_id)
-        .single(),
-      admin
-        .from("exam_questions")
-        .select("question_id, weight")
-        .eq("exam_id", attempt.exam_id),
-      admin
-        .from("student_answers")
-        .select("question_id, selected_option_id, selected_option_ids, statement_answers, essay_answer, is_flagged, is_answered, answer_version, server_timestamp")
-        .eq("attempt_id", attempt.id),
-    ]);
+  const [
+    { data: exam },
+    { data: session },
+    { data: examQuestions },
+    { data: savedAnswers },
+    schoolBranding,
+  ] = await Promise.all([
+    admin
+      .from("exams")
+      .select("id, title, description, duration_minutes, anti_cheat_config, face_verification_enabled, status, subject_id, subjects(name)")
+      .eq("id", attempt.exam_id)
+      .single(),
+    admin
+      .from("exam_sessions")
+      .select("id, name, session_number, starts_at, ends_at")
+      .eq("id", attempt.session_id)
+      .single(),
+    admin
+      .from("exam_questions")
+      .select("question_id, weight")
+      .eq("exam_id", attempt.exam_id),
+    admin
+      .from("student_answers")
+      .select("question_id, selected_option_id, selected_option_ids, statement_answers, essay_answer, is_flagged, is_answered, answer_version, server_timestamp")
+      .eq("attempt_id", attempt.id),
+    loadSchoolBranding(admin, attempt.school_id),
+  ]);
 
   if (!exam || !session) {
     throw new Error("Konfigurasi ujian tidak ditemukan.");
@@ -384,6 +391,13 @@ export async function getSanitizedExamPayload(
     exam,
     session,
     student,
+    school: schoolBranding
+      ? {
+          name: schoolBranding.name,
+          code: schoolBranding.code,
+          logo_url: schoolBranding.logoUrl,
+        }
+      : null,
     questions: sanitizedQuestions,
     savedAnswers: (savedAnswers || []) as StudentSavedAnswerState[],
     serverNow: now.toISOString(),

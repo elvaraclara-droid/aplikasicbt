@@ -2,7 +2,7 @@
 
 import React, { useState } from "react";
 import Link from "next/link";
-import { usePathname, useRouter } from "next/navigation";
+import { usePathname } from "next/navigation";
 import {
   LogOut,
   Menu,
@@ -13,7 +13,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { APP_AUTHOR_CREDIT, cn, formatDateTimeID } from "@/lib/utils";
-import { AppLogo } from "@/components/branding/app-logo";
+import { AppLogo, SchoolLogo } from "@/components/branding/app-logo";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Label } from "@/components/ui/input";
@@ -52,16 +52,17 @@ interface ActiveSessionRow {
 export function DashboardShell({
   profile,
   schoolName,
+  schoolLogoUrl,
   navItems,
   children,
 }: {
   profile: ProfileRecord;
   schoolName?: string | null;
+  schoolLogoUrl?: string | null;
   navItems: NavItem[];
   children: React.ReactNode;
 }) {
   const pathname = usePathname();
-  const router = useRouter();
   const [mobileOpen, setMobileOpen] = useState(false);
   const [loggingOut, setLoggingOut] = useState(false);
 
@@ -82,8 +83,7 @@ export function DashboardShell({
     try {
       await fetch("/api/auth/logout", { method: "POST" });
       toast.success("Anda telah keluar dari sistem.");
-      router.push("/login");
-      router.refresh();
+      window.location.assign("/login");
     } catch {
       toast.error("Gagal logout.");
     } finally {
@@ -163,6 +163,14 @@ export function DashboardShell({
         </div>
 
         <div className="border-b border-slate-100 px-5 py-3">
+          {schoolName && (
+            <div className="mb-2 flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5">
+              <SchoolLogo logoUrl={schoolLogoUrl} schoolName={schoolName} className="h-7 w-7" />
+              <span className="truncate text-xs font-semibold text-slate-700">
+                {schoolName}
+              </span>
+            </div>
+          )}
           <Badge variant="primary" className="mb-1">
             {ROLE_LABELS[profile.role]}
           </Badge>
@@ -171,7 +179,6 @@ export function DashboardShell({
           </p>
           <p className="truncate text-xs text-slate-500">
             @{profile.username}
-            {schoolName ? ` • ${schoolName}` : ""}
           </p>
         </div>
 
@@ -235,9 +242,12 @@ export function DashboardShell({
       {/* Mobile Header + Drawer */}
       <div className="flex flex-1 flex-col">
         <header className="flex h-14 items-center justify-between border-b border-slate-200 bg-white px-4 lg:hidden">
-          <div className="flex items-center gap-2">
+          <div className="flex min-w-0 items-center gap-2">
             <AppLogo className="h-9 w-auto shrink-0" />
-            <span className="text-sm font-bold text-slate-900">CBT SMART EXAM</span>
+            <SchoolLogo logoUrl={schoolLogoUrl} schoolName={schoolName} className="h-7 w-7" />
+            <span className="truncate text-sm font-bold text-slate-900">
+              {schoolName || "CBT SMART EXAM"}
+            </span>
           </div>
           <Button
             variant="ghost"
@@ -252,9 +262,15 @@ export function DashboardShell({
         {mobileOpen && (
           <div className="border-b border-slate-200 bg-white p-3 lg:hidden">
             <div className="mb-2 flex items-center justify-between px-2">
-              <div>
-                <p className="text-sm font-semibold text-slate-900">{profile.full_name}</p>
-                <p className="text-xs text-slate-500">{ROLE_LABELS[profile.role]}</p>
+              <div className="flex items-center gap-2">
+                <SchoolLogo logoUrl={schoolLogoUrl} schoolName={schoolName} className="h-8 w-8" />
+                <div>
+                  <p className="text-sm font-semibold text-slate-900">{profile.full_name}</p>
+                  <p className="text-xs text-slate-500">
+                    {ROLE_LABELS[profile.role]}
+                    {schoolName ? ` • ${schoolName}` : ""}
+                  </p>
+                </div>
               </div>
               <Button variant="outline" size="sm" onClick={handleLogout}>
                 Keluar

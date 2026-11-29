@@ -7,6 +7,7 @@ import {
   deleteAcademicEntity,
   type AcademicQueryClient,
 } from "@/lib/academic/deletion-guard";
+import { getSchoolLogoPublicUrl } from "@/lib/schools/logo";
 
 export async function GET(request: NextRequest) {
   const auth = await requireRoleApi(["school_admin", "teacher", "supervisor", "super_admin"]);
@@ -38,7 +39,9 @@ export async function GET(request: NextRequest) {
   ]);
 
   return NextResponse.json({
-    school,
+    school: school
+      ? { ...school, logo_url: getSchoolLogoPublicUrl(school.logo_path) }
+      : null,
     settings,
     academicYears: academicYears || [],
     semesters: semesters || [],

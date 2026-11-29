@@ -7,8 +7,15 @@ import {
   stripHtmlToPlainText,
 } from "@/lib/security/html-sanitizer";
 import { recordAuditLog } from "@/lib/security/audit";
-import { buildQuestionTemplateDocxBuffer } from "@/lib/questions/docx-template";
+import {
+  buildQuestionTemplateDocxBuffer,
+  type SchoolDocxHeader,
+} from "@/lib/questions/docx-template";
 import { parseQuestionsFromDocxBuffer } from "@/lib/questions/docx-parser";
+import {
+  downloadSchoolLogoAsset,
+  loadSchoolBranding,
+} from "@/lib/schools/logo";
 import type {
   DifficultyLevel,
   McmaScoringMode,
@@ -214,8 +221,25 @@ export async function GET(request: NextRequest) {
   if (!auth.ok) return auth.response;
 
   const format = request.nextUrl.searchParams.get("format");
+  const admin = createSupabaseAdminClient();
+
   if (format === "docx-template") {
-    const buffer = await buildQuestionTemplateDocxBuffer();
+    let schoolHeader: SchoolDocxHeader | undefined;
+    if (auth.ctx.profile.school_id) {
+      const branding = await loadSchoolBranding(admin, auth.ctx.profile.school_id);
+      if (branding) {
+        const logoAsset = await downloadSchoolLogoAsset(admin, branding.logoPath);
+        schoolHeader = {
+          name: branding.name,
+          code: branding.code,
+          city: branding.city,
+          logoBuffer: logoAsset?.buffer,
+          logoType: logoAsset?.type,
+          logoDimensions: logoAsset?.dimensions ?? null,
+        };
+      }
+    }
+    const buffer = await buildQuestionTemplateDocxBuffer(schoolHeader);
     return new NextResponse(new Uint8Array(buffer), {
       headers: {
         "Content-Type":
@@ -233,7 +257,6 @@ export async function GET(request: NextRequest) {
   }
 
   const bankId = request.nextUrl.searchParams.get("bankId");
-  const admin = createSupabaseAdminClient();
 
   let query = admin
     .from("questions")

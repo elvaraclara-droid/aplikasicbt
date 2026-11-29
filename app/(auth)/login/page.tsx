@@ -1,7 +1,7 @@
 "use client";
 
 import React, { Suspense, useState } from "react";
-import { useRouter, useSearchParams } from "next/navigation";
+import { useSearchParams } from "next/navigation";
 import { KeyRound, UserCheck, Loader2, AlertCircle } from "lucide-react";
 import { toast } from "sonner";
 import { AppLogo } from "@/components/branding/app-logo";
@@ -12,7 +12,6 @@ import { PasswordInput } from "@/components/ui/password-input";
 import { APP_AUTHOR_CREDIT, cn } from "@/lib/utils";
 
 function LoginFormContent() {
-  const router = useRouter();
   const searchParams = useSearchParams();
   const initialTab = searchParams.get("tab") === "staff" ? "staff" : "student";
 
@@ -49,8 +48,7 @@ function LoginFormContent() {
         return;
       }
       toast.success("Autentikasi & Token Ujian Terverifikasi!");
-      router.push(data.redirectTo || "/student");
-      router.refresh();
+      window.location.assign(data.redirectTo || "/student");
     } catch {
       setErrorMsg("Gagal terhubung ke server autentikasi.");
     } finally {
@@ -77,8 +75,7 @@ function LoginFormContent() {
         return;
       }
       toast.success("Berhasil masuk ke portal.");
-      router.push(data.redirectTo || "/");
-      router.refresh();
+      window.location.assign(data.redirectTo || "/");
     } catch {
       setErrorMsg("Gagal terhubung ke server autentikasi.");
     } finally {

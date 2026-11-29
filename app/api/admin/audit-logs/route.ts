@@ -14,7 +14,9 @@ export async function GET() {
     .limit(150);
 
   if (auth.ctx.profile.role === "school_admin" && auth.ctx.profile.school_id) {
-    query = query.eq("school_id", auth.ctx.profile.school_id);
+    query = query
+      .eq("school_id", auth.ctx.profile.school_id)
+      .or("actor_role.is.null,actor_role.neq.super_admin");
   }
 
   const { data, error } = await query;

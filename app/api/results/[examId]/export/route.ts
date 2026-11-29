@@ -4,6 +4,11 @@ import { jsPDF } from "jspdf";
 import autoTable from "jspdf-autotable";
 import { requireRoleApi } from "@/lib/auth/session";
 import { createSupabaseAdminClient } from "@/lib/supabase/admin";
+import {
+  downloadSchoolLogoAsset,
+  fitInsideBox,
+  loadSchoolBranding,
+} from "@/lib/schools/logo";
 
 export async function GET(
   request: NextRequest,
@@ -99,18 +104,50 @@ export async function GET(
   }
 
   if (format === "pdf") {
+    const branding = await loadSchoolBranding(admin, exam.school_id);
+    const logoAsset = await downloadSchoolLogoAsset(admin, branding?.logoPath);
+
     const doc = new jsPDF({ orientation: "landscape" });
-    doc.setFontSize(14);
-    doc.text(`LAPORAN HASIL UJIAN — CBT SMART EXAM`, 14, 16);
-    doc.setFontSize(10);
-    doc.text(
-      `Ujian: ${exam.title} | Tanggal: ${exam.exam_date} | Jumlah Peserta: ${rows.length}`,
-      14,
-      23
-    );
+    let textX = 14;
+    if (logoAsset) {
+      const box = fitInsideBox(logoAsset.dimensions, 18, 18);
+      doc.addImage(
+        logoAsset.buffer.toString("base64"),
+        logoAsset.type === "png" ? "PNG" : "JPEG",
+        14,
+        9,
+        box.width,
+        box.height
+      );
+      textX = 14 + box.width + 4;
+    }
+
+    if (branding?.name) {
+      doc.setFontSize(12);
+      doc.text(branding.name.toUpperCase(), textX, 14);
+      doc.setFontSize(13);
+      doc.text("LAPORAN HASIL UJIAN — CBT SMART EXAM", textX, 20);
+      doc.setFontSize(9.5);
+      doc.text(
+        `Ujian: ${exam.title} | Tanggal: ${exam.exam_date} | Jumlah Peserta: ${rows.length}`,
+        textX,
+        26
+      );
+      doc.setDrawColor(30, 58, 138);
+      doc.line(14, 30, 283, 30);
+    } else {
+      doc.setFontSize(14);
+      doc.text(`LAPORAN HASIL UJIAN — CBT SMART EXAM`, textX, 16);
+      doc.setFontSize(10);
+      doc.text(
+        `Ujian: ${exam.title} | Tanggal: ${exam.exam_date} | Jumlah Peserta: ${rows.length}`,
+        textX,
+        23
+      );
+    }
 
     autoTable(doc, {
-      startY: 28,
+      startY: branding?.name ? 34 : 28,
       head: [["No", "NIS", "Nama Siswa", "Kelas", "Auto", "Manual", "Total", "Nilai (%)", "Status"]],
       body: rows.map((r) => [
         r.no,

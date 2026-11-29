@@ -4,6 +4,7 @@ import {
   Document,
   Footer,
   HeadingLevel,
+  ImageRun,
   Packer,
   Paragraph,
   ShadingType,
@@ -13,7 +14,17 @@ import {
   TextRun,
   WidthType,
 } from "docx";
+import { fitInsideBox, type SchoolLogoFileType } from "@/lib/schools/logo";
 import { APP_AUTHOR_CREDIT } from "@/lib/utils";
+
+export interface SchoolDocxHeader {
+  name: string;
+  code?: string | null;
+  city?: string | null;
+  logoBuffer?: Buffer;
+  logoType?: SchoolLogoFileType;
+  logoDimensions?: { width: number; height: number } | null;
+}
 
 interface SampleFieldRow {
   label: string;
@@ -204,10 +215,88 @@ function guideBullet(lead: string, detail: string): Paragraph {
 }
 
 /**
- * Generates an official Microsoft Word (.docx) template with structured 2-column question tables.
+ * Generates an official Microsoft Word (.docx) template with structured 2-column question tables
+ * and optional school letterhead branding (using Paragraphs only so table parsing stays exact).
  */
-export async function buildQuestionTemplateDocxBuffer(): Promise<Buffer> {
+export async function buildQuestionTemplateDocxBuffer(
+  schoolHeader?: SchoolDocxHeader
+): Promise<Buffer> {
+  const kopChildren: Array<Paragraph | Table> = [];
+  if (schoolHeader?.name) {
+    if (schoolHeader.logoBuffer && schoolHeader.logoType) {
+      const dims = fitInsideBox(schoolHeader.logoDimensions ?? null, 56, 56);
+      kopChildren.push(
+        new Paragraph({
+          alignment: AlignmentType.CENTER,
+          spacing: { after: 60 },
+          children: [
+            new ImageRun({
+              type: schoolHeader.logoType,
+              data: schoolHeader.logoBuffer,
+              transformation: { width: dims.width, height: dims.height },
+              altText: {
+                name: "logo-sekolah",
+                title: `Logo ${schoolHeader.name}`,
+                description: `Logo resmi ${schoolHeader.name}`,
+              },
+            }),
+          ],
+        })
+      );
+    }
+
+    const subtitleParts = [schoolHeader.code, schoolHeader.city].filter(Boolean);
+    kopChildren.push(
+      new Paragraph({
+        alignment: AlignmentType.CENTER,
+        spacing: { after: subtitleParts.length ? 40 : 180 },
+        border:
+          subtitleParts.length === 0
+            ? {
+                bottom: {
+                  style: BorderStyle.DOUBLE,
+                  size: 8,
+                  color: "1E3A8A",
+                },
+              }
+            : undefined,
+        children: [
+          new TextRun({
+            text: schoolHeader.name.toUpperCase(),
+            bold: true,
+            size: 26,
+            color: "0F172A",
+          }),
+        ],
+      })
+    );
+
+    if (subtitleParts.length > 0) {
+      kopChildren.push(
+        new Paragraph({
+          alignment: AlignmentType.CENTER,
+          spacing: { after: 180 },
+          border: {
+            bottom: {
+              style: BorderStyle.DOUBLE,
+              size: 8,
+              color: "1E3A8A",
+            },
+          },
+          children: [
+            new TextRun({
+              text: subtitleParts.join(" • "),
+              size: 18,
+              color: "475569",
+            }),
+          ],
+        })
+      );
+    }
+  }
+
   const children: Array<Paragraph | Table> = [
+    ...kopChildren,
     new Paragraph({
       heading: HeadingLevel.HEADING_1,
       spacing: { after: 80 },

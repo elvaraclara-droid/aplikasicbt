@@ -29,7 +29,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Textarea } from "@/components/ui/input";
-import { AppLogo } from "@/components/branding/app-logo";
+import { AppLogo, SchoolLogo } from "@/components/branding/app-logo";
 import { MathRichContent } from "@/components/exam/math-content";
 import { DynamicWatermark } from "@/components/exam/dynamic-watermark";
 import { useExamProctoring } from "@/hooks/use-exam-proctoring";
@@ -70,6 +70,12 @@ interface ExamStudentHeaderInfo {
   profiles?: { full_name?: string } | null;
 }
 
+interface ExamSchoolHeaderInfo {
+  name: string;
+  code?: string | null;
+  logo_url?: string | null;
+}
+
 interface ExamAnnouncementView {
   id: string;
   title: string;
@@ -91,6 +97,7 @@ export default function StudentExamPage() {
   const [exam, setExam] = useState<ExamHeaderInfo | null>(null);
   const [session, setSession] = useState<ExamSessionHeaderInfo | null>(null);
   const [student, setStudent] = useState<ExamStudentHeaderInfo | null>(null);
+  const [school, setSchool] = useState<ExamSchoolHeaderInfo | null>(null);
   const [questions, setQuestions] = useState<StudentExamQuestionDTO[]>([]);
   const [attemptStatus, setAttemptStatus] = useState<AttemptStatus>("NORMAL");
 
@@ -150,6 +157,7 @@ export default function StudentExamPage() {
       setExam(data.exam);
       setSession(data.session);
       setStudent(data.student);
+      setSchool(data.school || null);
       setQuestions(data.questions || []);
       setAttemptStatus(data.attempt.status);
       setRemainingSeconds(data.remainingSeconds ?? 0);
@@ -699,9 +707,17 @@ export default function StudentExamPage() {
         <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-3">
             <AppLogo className="h-9 w-auto shrink-0 sm:h-10" />
+            <SchoolLogo
+              logoUrl={school?.logo_url}
+              schoolName={school?.name}
+              className="h-9 w-9 sm:h-10 sm:w-10"
+            />
             <div>
-              <h1 className="text-sm font-bold text-slate-900 sm:text-base">{exam?.title}</h1>
+              <h1 className="text-sm font-bold text-slate-900 sm:text-base">
+                {exam?.title}
+              </h1>
               <p className="text-xs text-slate-500">
+                {school?.name ? `${school.name} • ` : ""}
                 {student?.profiles?.full_name} ({student?.nis}) • {exam?.subjects?.name} •{" "}
                 {session?.name}
               </p>
