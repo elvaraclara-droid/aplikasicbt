@@ -130,12 +130,15 @@ export interface QuestionBankView {
 
 export interface QuestionView {
   id: string;
+  subject_id?: string;
+  bank_id?: string;
   question_type: QuestionType;
   difficulty: DifficultyLevel;
   stem_html: string;
   stem_plain: string | null;
   default_weight: number;
   subjects?: SubjectRef | null;
+  question_banks?: { title?: string } | null;
   question_media?: Array<{ id: string; file_name: string }>;
 }
 

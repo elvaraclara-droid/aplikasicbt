@@ -9,6 +9,7 @@ import { Button } from "@/components/ui/button";
 import { Input, Label, SelectNative } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
 import { DeleteExamButton } from "@/components/exams/delete-exam-button";
+import { pickRandomSubset } from "@/lib/exams/question-selection";
 import {
   formatDateTimeID,
   toLocalDateInputValue,
@@ -18,6 +19,7 @@ import type {
   ClassRef,
   ExamSessionSummary,
   ExamSummary,
+  QuestionBankView,
   QuestionView,
   SubjectRef,
   SupervisorListRow,
@@ -29,6 +31,7 @@ export default function TeacherExamsPage() {
   const [subjects, setSubjects] = useState<SubjectRef[]>([]);
   const [classes, setClasses] = useState<ClassRef[]>([]);
   const [supervisors, setSupervisors] = useState<SupervisorListRow[]>([]);
+  const [banks, setBanks] = useState<QuestionBankView[]>([]);
   const [questions, setQuestions] = useState<QuestionView[]>([]);
 
   // Create exam state
@@ -47,6 +50,11 @@ export default function TeacherExamsPage() {
   const [isMakeup, setIsMakeup] = useState(false);
   const [parentExamId, setParentExamId] = useState("");
   const [selectedQuestionIds, setSelectedQuestionIds] = useState<string[]>([]);
+  const [filterSubjectId, setFilterSubjectId] = useState("");
+  const [filterBankId, setFilterBankId] = useState("");
+  const [filterSearch, setFilterSearch] = useState("");
+  const [quickPickCount, setQuickPickCount] = useState("30");
+  const [studentQuestionCount, setStudentQuestionCount] = useState("");
 
   // Assignment panel
   const [assignExamId, setAssignExamId] = useState("");
@@ -57,22 +65,25 @@ export default function TeacherExamsPage() {
 
   const loadAll = useCallback(async () => {
     try {
-      const [eRes, aRes, qRes, uRes] = await Promise.all([
+      const [eRes, aRes, qRes, bRes, uRes] = await Promise.all([
         fetch("/api/exams"),
         fetch("/api/admin/academic"),
         fetch("/api/questions"),
+        fetch("/api/questions/banks"),
         fetch("/api/admin/users?role=supervisor"),
       ]);
-      const [eData, aData, qData, uData] = await Promise.all([
+      const [eData, aData, qData, bData, uData] = await Promise.all([
         eRes.json(),
         aRes.json(),
         qRes.json(),
+        bRes.json(),
         uRes.json(),
       ]);
       setExams(eData.exams || []);
       setSubjects(aData.subjects || []);
       setClasses(aData.classes || []);
       setQuestions(qData.questions || []);
+      setBanks(bData.banks || []);
       setSupervisors(uData.supervisors || []);
       if (!subjectId && aData.subjects?.length) setSubjectId(aData.subjects[0].id);
       if (!assignExamId && eData.exams?.length) {
@@ -97,6 +108,21 @@ export default function TeacherExamsPage() {
     e.preventDefault();
     if (selectedQuestionIds.length === 0) {
       toast.error("Pilih minimal 1 soal dari bank soal.");
+      return;
+    }
+
+    const parsedQuestionCount = studentQuestionCount.trim()
+      ? Number(studentQuestionCount.trim())
+      : null;
+    if (
+      parsedQuestionCount !== null &&
+      (!Number.isInteger(parsedQuestionCount) ||
+        parsedQuestionCount < 1 ||
+        parsedQuestionCount > selectedQuestionIds.length)
+    ) {
+      toast.error(
+        `Jumlah soal tampil per siswa harus antara 1 sampai ${selectedQuestionIds.length}.`
+      );
       return;
     }
 
@@ -125,6 +151,7 @@ export default function TeacherExamsPage() {
         parent_exam_id: isMakeup && parentExamId ? parentExamId : null,
         face_verification_enabled: faceVerificationEnabled,
         question_ids: selectedQuestionIds,
+        question_count: parsedQuestionCount,
         sessions,
       }),
     });
@@ -136,7 +163,39 @@ export default function TeacherExamsPage() {
     toast.success("Ujian berhasil dibuat dan dijadwalkan.");
     setTitle("");
     setSelectedQuestionIds([]);
+    setStudentQuestionCount("");
     loadAll();
+  }
+
+  const filteredQuestions = questions.filter((q) => {
+    if (filterSubjectId && q.subject_id !== filterSubjectId) return false;
+    if (filterBankId && q.bank_id !== filterBankId) return false;
+    if (filterSearch.trim()) {
+      const needle = filterSearch.trim().toLowerCase();
+      const hay = `${q.stem_plain || ""} ${q.subjects?.name || ""} ${q.question_banks?.title || ""}`.toLowerCase();
+      if (!hay.includes(needle)) return false;
+    }
+    return true;
+  });
+
+  const filteredBanks = filterSubjectId
+    ? banks.filter((b) => b.subject_id === filterSubjectId)
+    : banks;
+
+  function handleQuickRandomPick() {
+    if (filteredQuestions.length === 0) {
+      toast.error("Tidak ada soal sesuai filter untuk dipilih.");
+      return;
+    }
+    const target = Number(quickPickCount);
+    if (!Number.isInteger(target) || target < 1) {
+      toast.error("Masukkan jumlah soal acak minimal 1.");
+      return;
+    }
+    const capped = Math.min(target, filteredQuestions.length);
+    const picked = pickRandomSubset(filteredQuestions, capped).map((q) => q.id);
+    setSelectedQuestionIds(picked);
+    toast.success(`${picked.length} soal acak dipilih dari ${filteredQuestions.length} soal.`);
   }
 
   async function handleEnrollClass() {
@@ -334,42 +393,158 @@ export default function TeacherExamsPage() {
             )}
 
             {/* Question Picker */}
-            <div className="space-y-2 rounded-xl border border-slate-200 p-4">
-              <div className="flex items-center justify-between">
-                <Label>Pilih Soal ({selectedQuestionIds.length} dipilih)</Label>
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  onClick={() => setSelectedQuestionIds(questions.map((q) => q.id))}
-                >
-                  Pilih Semua ({questions.length})
-                </Button>
-              </div>
-              <div className="max-h-48 space-y-1.5 overflow-y-auto text-xs">
-                {questions.map((q) => {
-                  const checked = selectedQuestionIds.includes(q.id);
-                  return (
-                    <label
-                      key={q.id}
-                      className="flex cursor-pointer items-center gap-2 rounded-md border border-slate-100 p-2 hover:bg-slate-50"
+            <div className="space-y-3 rounded-xl border border-slate-200 p-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <Label>
+                  Pilih Soal ({selectedQuestionIds.length} dipilih dari {filteredQuestions.length}{" "}
+                  tampil)
+                </Label>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Input
+                    type="number"
+                    min={1}
+                    max={Math.max(filteredQuestions.length, 1)}
+                    className="h-8 w-20 text-xs"
+                    value={quickPickCount}
+                    onChange={(e) => setQuickPickCount(e.target.value)}
+                    aria-label="Jumlah soal acak"
+                  />
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={handleQuickRandomPick}
+                  >
+                    Pilih Acak ({Math.min(Number(quickPickCount) || 0, filteredQuestions.length)})
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={() =>
+                      setSelectedQuestionIds((prev) => [
+                        ...new Set([...prev, ...filteredQuestions.map((q) => q.id)]),
+                      ])
+                    }
+                  >
+                    Pilih Semua ({filteredQuestions.length})
+                  </Button>
+                  {selectedQuestionIds.length > 0 && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      onClick={() => setSelectedQuestionIds([])}
                     >
-                      <input
-                        type="checkbox"
-                        checked={checked}
-                        onChange={(e) => {
-                          if (e.target.checked) {
-                            setSelectedQuestionIds((prev) => [...prev, q.id]);
-                          } else {
-                            setSelectedQuestionIds((prev) => prev.filter((id) => id !== q.id));
-                          }
-                        }}
-                      />
-                      <Badge variant="default">{q.question_type}</Badge>
-                      <span className="truncate">{q.stem_plain || "Soal"}</span>
-                    </label>
-                  );
-                })}
+                      Reset
+                    </Button>
+                  )}
+                </div>
+              </div>
+
+              <div className="grid gap-2 sm:grid-cols-3">
+                <SelectNative
+                  value={filterSubjectId}
+                  onChange={(e) => {
+                    setFilterSubjectId(e.target.value);
+                    setFilterBankId("");
+                  }}
+                >
+                  <option value="">Semua Mata Pelajaran</option>
+                  {subjects.map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.name}
+                    </option>
+                  ))}
+                </SelectNative>
+                <SelectNative
+                  value={filterBankId}
+                  onChange={(e) => setFilterBankId(e.target.value)}
+                >
+                  <option value="">Semua Bank Soal</option>
+                  {filteredBanks.map((b) => (
+                    <option key={b.id} value={b.id}>
+                      {b.title}
+                    </option>
+                  ))}
+                </SelectNative>
+                <Input
+                  placeholder="Cari teks soal..."
+                  value={filterSearch}
+                  onChange={(e) => setFilterSearch(e.target.value)}
+                />
+              </div>
+
+              <div className="max-h-52 space-y-1.5 overflow-y-auto text-xs">
+                {filteredQuestions.length === 0 ? (
+                  <p className="py-4 text-center text-slate-500">
+                    Tidak ada soal pada filter ini.
+                  </p>
+                ) : (
+                  filteredQuestions.map((q) => {
+                    const checked = selectedQuestionIds.includes(q.id);
+                    return (
+                      <label
+                        key={q.id}
+                        className="flex cursor-pointer items-center gap-2 rounded-md border border-slate-100 p-2 hover:bg-slate-50"
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={(e) => {
+                            if (e.target.checked) {
+                              setSelectedQuestionIds((prev) => [...prev, q.id]);
+                            } else {
+                              setSelectedQuestionIds((prev) =>
+                                prev.filter((id) => id !== q.id)
+                              );
+                            }
+                          }}
+                        />
+                        <Badge variant="default">{q.question_type}</Badge>
+                        {q.subjects?.name && (
+                          <span className="shrink-0 rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-600">
+                            {q.subjects.name}
+                          </span>
+                        )}
+                        <span className="truncate">{q.stem_plain || "Soal"}</span>
+                      </label>
+                    );
+                  })
+                )}
+              </div>
+
+              <div className="rounded-lg border border-blue-100 bg-blue-50/70 p-3 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="space-y-0.5">
+                    <Label htmlFor="student-question-count" className="text-xs text-slate-800">
+                      Jumlah Soal Tampil per Siswa (Opsional — Mode Pool Acak)
+                    </Label>
+                    <p className="text-[11px] text-slate-600">
+                      Misal: pilih 50 soal lalu isi 30 agar setiap siswa mendapat 30 soal acak
+                      berbeda. Kosongkan untuk menampilkan seluruh soal terpilih.
+                    </p>
+                  </div>
+                  <Input
+                    id="student-question-count"
+                    type="number"
+                    min={1}
+                    max={Math.max(selectedQuestionIds.length, 1)}
+                    className="h-8 w-36 bg-white text-xs"
+                    placeholder={`Semua (${selectedQuestionIds.length})`}
+                    value={studentQuestionCount}
+                    onChange={(e) => setStudentQuestionCount(e.target.value)}
+                  />
+                </div>
+                {selectedQuestionIds.length > 0 && (
+                  <p className="mt-2 font-medium text-blue-900">
+                    {studentQuestionCount.trim() &&
+                    Number(studentQuestionCount) >= 1 &&
+                    Number(studentQuestionCount) < selectedQuestionIds.length
+                      ? `Mode Pool Aktif: Bank berisi ${selectedQuestionIds.length} soal — setiap siswa mengerjakan ${Number(studentQuestionCount)} soal acak berbeda & dinilai dari ${Number(studentQuestionCount)} soal tersebut.`
+                      : `Setiap siswa mengerjakan ${selectedQuestionIds.length} soal yang sama (urutan soal diacak per siswa).`}
+                  </p>
+                )}
               </div>
             </div>
 
@@ -481,8 +656,8 @@ export default function TeacherExamsPage() {
                     {ex.is_makeup && <Badge variant="warning">Susulan</Badge>}
                   </div>
                   <p className="mt-1 text-xs text-slate-500">
-                    {ex.subjects?.name} • {ex.exam_sessions?.length || 1} sesi •{" "}
-                    {formatDateTimeID(ex.starts_at)}
+                    {ex.subjects?.name} • {ex.total_questions} soal tampil •{" "}
+                    {ex.exam_sessions?.length || 1} sesi • {formatDateTimeID(ex.starts_at)}
                   </p>
                 </div>
                 <div className="flex flex-wrap gap-2">

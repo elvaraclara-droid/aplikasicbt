@@ -3,6 +3,7 @@ import { z } from "zod";
 import { requireRoleApi } from "@/lib/auth/session";
 import { createSupabaseAdminClient } from "@/lib/supabase/admin";
 import { recordAuditLog } from "@/lib/security/audit";
+import { normalizeDisplayedQuestionCount } from "@/lib/exams/question-selection";
 
 export async function GET() {
   const auth = await requireRoleApi([
@@ -134,6 +135,7 @@ const createExamSchema = z.object({
     })
     .optional(),
   question_ids: z.array(z.string().uuid()).min(1),
+  question_count: z.number().int().min(1).max(500).optional().nullable(),
   sessions: z
     .array(
       z.object({
@@ -176,6 +178,15 @@ export async function POST(request: NextRequest) {
     );
   }
 
+  const uniqueQuestionIds = Array.from(new Set(data.question_ids));
+  const countCheck = normalizeDisplayedQuestionCount(
+    uniqueQuestionIds.length,
+    data.question_count
+  );
+  if (!countCheck.valid) {
+    return NextResponse.json({ error: countCheck.error }, { status: 400 });
+  }
+
   const { data: exam, error: examErr } = await admin
     .from("exams")
     .insert({
@@ -192,7 +203,7 @@ export async function POST(request: NextRequest) {
       starts_at: data.starts_at,
       ends_at: data.ends_at,
       duration_minutes: data.duration_minutes,
-      total_questions: data.question_ids.length,
+      total_questions: countCheck.displayedCount,
       passing_score: data.passing_score,
       max_attempts: data.max_attempts,
       retake_policy: data.retake_policy,
@@ -218,11 +229,11 @@ export async function POST(request: NextRequest) {
   const { data: qRows } = await admin
     .from("questions")
     .select("id, default_weight")
-    .in("id", data.question_ids);
+    .in("id", uniqueQuestionIds);
   const weightLookup = new Map((qRows || []).map((q) => [q.id, q.default_weight]));
 
   await admin.from("exam_questions").insert(
-    data.question_ids.map((qId, idx) => ({
+    uniqueQuestionIds.map((qId, idx) => ({
       school_id: schoolId,
       exam_id: exam.id,
       question_id: qId,
@@ -263,7 +274,8 @@ export async function POST(request: NextRequest) {
     entityId: exam.id,
     metadata: {
       title: exam.title,
-      total_questions: data.question_ids.length,
+      total_questions: countCheck.displayedCount,
+      pool_questions: uniqueQuestionIds.length,
       session_count: data.sessions.length,
       face_verification_enabled: data.face_verification_enabled,
       is_makeup: data.is_makeup,

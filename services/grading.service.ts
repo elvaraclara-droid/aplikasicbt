@@ -1,6 +1,7 @@
 import "server-only";
 import { createSupabaseAdminClient } from "@/lib/supabase/admin";
 import { gradeQuestionResponse } from "@/lib/grading/auto-grader";
+import { selectAssignedExamQuestionsForGrading } from "@/lib/exams/question-selection";
 import { recordAuditLog } from "@/lib/security/audit";
 import type { McmaScoringMode, QuestionType, UserRole } from "@/types/database";
 
@@ -9,7 +10,7 @@ export async function gradeAttemptOnServer(attemptId: string) {
 
   const { data: attempt, error: attemptErr } = await admin
     .from("exam_attempts")
-    .select("id, school_id, exam_id, session_id, student_id")
+    .select("id, school_id, exam_id, session_id, student_id, question_sequence")
     .eq("id", attemptId)
     .single();
 
@@ -39,7 +40,12 @@ export async function gradeAttemptOnServer(attemptId: string) {
     throw new Error("Data soal ujian tidak ditemukan.");
   }
 
-  const questionIds = examQuestions.map((eq) => eq.question_id);
+  const assignedExamQuestions = selectAssignedExamQuestionsForGrading(
+    examQuestions,
+    attempt.question_sequence
+  );
+
+  const questionIds = assignedExamQuestions.map((eq) => eq.question_id);
   const [{ data: questions }, { data: options }, { data: statements }] =
     await Promise.all([
       admin
@@ -64,7 +70,7 @@ export async function gradeAttemptOnServer(attemptId: string) {
   let maxPossibleScore = 0;
   let hasPendingManual = false;
 
-  for (const eq of examQuestions) {
+  for (const eq of assignedExamQuestions) {
     const q = questionMap.get(eq.question_id);
     if (!q) continue;
 

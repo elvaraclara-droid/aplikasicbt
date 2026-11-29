@@ -3,6 +3,7 @@ import crypto from "crypto";
 import { createSupabaseAdminClient } from "@/lib/supabase/admin";
 import { recordAuditLog } from "@/lib/security/audit";
 import { loadSchoolBranding } from "@/lib/schools/logo";
+import { buildAttemptQuestionOrder } from "@/lib/exams/question-selection";
 import { gradeAttemptOnServer } from "@/services/grading.service";
 import type {
   AttemptStatus,
@@ -148,9 +149,12 @@ export async function startOrResumeExamAttempt(params: {
     throw new Error("Ujian belum memiliki soal.");
   }
 
-  const orderedQuestionIds = exam.shuffle_questions
-    ? shuffleArray(examQuestions.map((q) => q.question_id))
-    : examQuestions.map((q) => q.question_id);
+  const orderedQuestionIds = buildAttemptQuestionOrder({
+    poolQuestionIds: examQuestions.map((q) => q.question_id),
+    displayedCount: Number(exam.total_questions || 0),
+    shuffleQuestions: Boolean(exam.shuffle_questions),
+    randomInt: (max) => crypto.randomInt(0, max),
+  });
 
   // Build option order per question if shuffle_options = true
   const { data: allOptions } = await admin

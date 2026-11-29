@@ -48,7 +48,7 @@ export async function GET(request: NextRequest) {
     .eq("school_id", schoolId)
     .neq("status", "archived")
     .order("created_at", { ascending: false })
-    .limit(200);
+    .limit(500);
 
   if (bankId) query = query.eq("bank_id", bankId);
   if (subjectId) query = query.eq("subject_id", subjectId);
