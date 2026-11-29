@@ -100,3 +100,26 @@ export function maskTokenHint(rawToken: string): string {
   }
   return `${normalized.slice(0, 2)}${"*".repeat(normalized.length - 4)}${normalized.slice(-2)}`;
 }
+
+/**
+ * Validates that a token activation window is chronological and does not expire in the past.
+ */
+export function assertTokenTimeWindow(
+  validFrom: string,
+  validUntil: string,
+  now: Date = new Date()
+): void {
+  const from = new Date(validFrom);
+  const until = new Date(validUntil);
+  if (Number.isNaN(from.getTime()) || Number.isNaN(until.getTime())) {
+    throw new Error("Format waktu mulai atau kedaluwarsa token tidak valid.");
+  }
+  if (until <= from) {
+    throw new Error("Waktu kedaluwarsa token harus lebih besar dari waktu mulai.");
+  }
+  if (until <= now) {
+    throw new Error(
+      "Waktu kedaluwarsa token sudah terlewat dari waktu saat ini. Sesuaikan jam kedaluwarsa ke depan."
+    );
+  }
+}

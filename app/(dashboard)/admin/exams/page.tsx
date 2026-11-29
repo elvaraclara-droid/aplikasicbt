@@ -3,13 +3,13 @@
 import React, { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import { toast } from "sonner";
-import { Copy, KeyRound, Loader2, Printer, Shield, Ban, Eye } from "lucide-react";
+import { Copy, KeyRound, Loader2, Printer, Shield, Ban, Eye, Clock, RefreshCw } from "lucide-react";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input, Label, SelectNative } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
 import { DeleteExamButton } from "@/components/exams/delete-exam-button";
-import { formatDateTimeID } from "@/lib/utils";
+import { formatDateTimeID, toLocalDateTimeInputValue } from "@/lib/utils";
 import type {
   AuditLogView,
   ExamSessionSummary,
@@ -29,16 +29,17 @@ export default function AdminExamsAndTokensPage() {
   const [examDetail, setExamDetail] = useState<ExamDetailState | null>(null);
   const [auditLogs, setAuditLogs] = useState<AuditLogView[]>([]);
 
-  // Token creation
+  // Token creation (always initialized in local browser timezone, never UTC-sliced)
   const [sessionId, setSessionId] = useState("");
   const [manualToken, setManualToken] = useState("");
-  const [validFrom, setValidFrom] = useState(
-    new Date(Date.now() - 5 * 60_000).toISOString().slice(0, 16)
+  const [validFrom, setValidFrom] = useState(() =>
+    toLocalDateTimeInputValue(new Date(Date.now() - 5 * 60_000))
   );
-  const [validUntil, setValidUntil] = useState(
-    new Date(Date.now() + 3 * 60 * 60_000).toISOString().slice(0, 16)
+  const [validUntil, setValidUntil] = useState(() =>
+    toLocalDateTimeInputValue(new Date(Date.now() + 3 * 60 * 60_000))
   );
   const [generatedTokenOnce, setGeneratedTokenOnce] = useState<string | null>(null);
+  const [updatingSchedule, setUpdatingSchedule] = useState(false);
 
   const loadExamsAndLogs = useCallback(async () => {
     try {
@@ -160,6 +161,40 @@ export default function AdminExamsAndTokensPage() {
       toast.success(`Status ujian diubah ke ${status}.`);
       loadSelectedExam(selectedExamId);
       loadExamsAndLogs();
+    }
+  }
+
+  function resetTokenWindowToNow() {
+    setValidFrom(toLocalDateTimeInputValue(new Date(Date.now() - 5 * 60_000)));
+    setValidUntil(toLocalDateTimeInputValue(new Date(Date.now() + 3 * 60 * 60_000)));
+  }
+
+  async function handleExtendSessionScheduleToNow() {
+    if (!selectedExamId || !sessionId) return;
+    setUpdatingSchedule(true);
+    try {
+      const nowStart = new Date(Date.now() - 5 * 60_000).toISOString();
+      const laterEnd = new Date(Date.now() + 3 * 60 * 60_000).toISOString();
+      const res = await fetch(`/api/exams/${selectedExamId}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          session_id: sessionId,
+          starts_at: nowStart,
+          ends_at: laterEnd,
+        }),
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok) {
+        toast.error(data?.error || "Gagal menyesuaikan jadwal sesi.");
+        return;
+      }
+      toast.success("Jadwal sesi ujian disesuaikan ke waktu sekarang (+3 jam).");
+      resetTokenWindowToNow();
+      loadSelectedExam(selectedExamId);
+      loadExamsAndLogs();
+    } finally {
+      setUpdatingSchedule(false);
     }
   }
 
@@ -292,27 +327,90 @@ export default function AdminExamsAndTokensPage() {
                 >
                   {(examDetail.sessions || []).map((s) => (
                     <option key={s.id} value={s.id}>
-                      {s.name} (Maks {s.max_participants} siswa)
+                      {s.name} ({formatDateTimeID(s.starts_at)} – {formatDateTimeID(s.ends_at)})
                     </option>
                   ))}
                 </SelectNative>
               </div>
-              <div className="grid grid-cols-2 gap-3">
-                <div className="space-y-1">
-                  <Label>Mulai Berlaku</Label>
-                  <Input
-                    type="datetime-local"
-                    value={validFrom}
-                    onChange={(e) => setValidFrom(e.target.value)}
-                  />
+
+              {(() => {
+                const selectedSession = (examDetail.sessions || []).find(
+                  (s) => s.id === sessionId
+                );
+                const isSessionExpired = Boolean(
+                  selectedSession?.ends_at &&
+                    new Date(selectedSession.ends_at).getTime() <= Date.now()
+                );
+                return selectedSession ? (
+                  <div
+                    className={`rounded-lg border p-3 text-xs ${
+                      isSessionExpired
+                        ? "border-amber-300 bg-amber-50 text-amber-950"
+                        : "border-slate-200 bg-slate-50 text-slate-700"
+                    }`}
+                  >
+                    <p className="font-medium">
+                      Jadwal Sesi: {formatDateTimeID(selectedSession.starts_at)} s/d{" "}
+                      {formatDateTimeID(selectedSession.ends_at)}
+                    </p>
+                    {isSessionExpired && (
+                      <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-semibold text-amber-900">
+                          Jadwal sesi sudah berakhir — siswa akan ditolak saat login meskipun token aktif.
+                        </span>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="warning"
+                          disabled={updatingSchedule}
+                          onClick={handleExtendSessionScheduleToNow}
+                        >
+                          {updatingSchedule ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <Clock className="h-3.5 w-3.5" />
+                          )}
+                          Sesuaikan Jadwal Sekarang (+3 Jam)
+                        </Button>
+                      </div>
+                    )}
+                  </div>
+                ) : null;
+              })()}
+
+              <div className="space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-medium text-slate-600">
+                    Rentang Waktu Berlaku Token (Waktu Lokal)
+                  </span>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    className="h-7 px-2 text-xs text-blue-800"
+                    onClick={resetTokenWindowToNow}
+                  >
+                    <RefreshCw className="h-3 w-3" />
+                    Reset ke Waktu Sekarang
+                  </Button>
                 </div>
-                <div className="space-y-1">
-                  <Label>Kedaluwarsa</Label>
-                  <Input
-                    type="datetime-local"
-                    value={validUntil}
-                    onChange={(e) => setValidUntil(e.target.value)}
-                  />
+                <div className="grid grid-cols-2 gap-3">
+                  <div className="space-y-1">
+                    <Label>Mulai Berlaku</Label>
+                    <Input
+                      type="datetime-local"
+                      value={validFrom}
+                      onChange={(e) => setValidFrom(e.target.value)}
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <Label>Kedaluwarsa</Label>
+                    <Input
+                      type="datetime-local"
+                      value={validUntil}
+                      onChange={(e) => setValidUntil(e.target.value)}
+                    />
+                  </div>
                 </div>
               </div>
 
@@ -342,34 +440,48 @@ export default function AdminExamsAndTokensPage() {
             </CardHeader>
             <CardContent>
               <div className="max-h-72 space-y-2 overflow-y-auto">
-                {(examDetail.tokens || []).map((t) => (
-                  <div
-                    key={t.id}
-                    className="flex items-center justify-between rounded-lg border border-slate-200 p-3 text-xs"
-                  >
-                    <div>
-                      <p className="font-mono font-bold text-slate-900">{t.token_hint}</p>
-                      <p className="text-slate-500">
-                        Mode: {t.generation_mode} • Dipakai: {t.use_count}x • Berlaku s/d{" "}
-                        {formatDateTimeID(t.valid_until)}
-                      </p>
-                    </div>
-                    <div className="flex items-center gap-2">
-                      <Badge variant={t.status === "active" ? "success" : "danger"}>
-                        {t.status}
-                      </Badge>
-                      {t.status === "active" && (
-                        <Button
-                          size="sm"
-                          variant="destructive"
-                          onClick={() => handleRevokeToken(t.id)}
+                {(examDetail.tokens || []).map((t) => {
+                  const isWindowExpired =
+                    t.status === "active" &&
+                    new Date(t.valid_until).getTime() <= Date.now();
+                  return (
+                    <div
+                      key={t.id}
+                      className="flex items-center justify-between rounded-lg border border-slate-200 p-3 text-xs"
+                    >
+                      <div>
+                        <p className="font-mono font-bold text-slate-900">{t.token_hint}</p>
+                        <p className="text-slate-500">
+                          Mode: {t.generation_mode} • Dipakai: {t.use_count}x
+                        </p>
+                        <p className="text-slate-500">
+                          Berlaku: {formatDateTimeID(t.valid_from)} s/d{" "}
+                          {formatDateTimeID(t.valid_until)}
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <Badge
+                          variant={
+                            t.status === "active" && !isWindowExpired
+                              ? "success"
+                              : "danger"
+                          }
                         >
-                          <Ban className="h-3.5 w-3.5" /> Cabut
-                        </Button>
-                      )}
+                          {isWindowExpired ? "expired" : t.status}
+                        </Badge>
+                        {t.status === "active" && (
+                          <Button
+                            size="sm"
+                            variant="destructive"
+                            onClick={() => handleRevokeToken(t.id)}
+                          >
+                            <Ban className="h-3.5 w-3.5" /> Cabut
+                          </Button>
+                        )}
+                      </div>
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             </CardContent>
           </Card>

@@ -61,6 +61,9 @@ const patchExamSchema = z.object({
   cancellation_reason: z.string().max(500).optional(),
   face_verification_enabled: z.boolean().optional(),
   results_published: z.boolean().optional(),
+  starts_at: z.string().optional(),
+  ends_at: z.string().optional(),
+  session_id: z.string().uuid().optional(),
 });
 
 export async function PATCH(
@@ -110,6 +113,37 @@ export async function PATCH(
   }
   if (parsed.data.face_verification_enabled !== undefined) {
     updates.face_verification_enabled = parsed.data.face_verification_enabled;
+  }
+
+  if (parsed.data.starts_at && parsed.data.ends_at) {
+    const startsAtDate = new Date(parsed.data.starts_at);
+    const endsAtDate = new Date(parsed.data.ends_at);
+    if (
+      Number.isNaN(startsAtDate.getTime()) ||
+      Number.isNaN(endsAtDate.getTime()) ||
+      endsAtDate <= startsAtDate
+    ) {
+      return NextResponse.json(
+        { error: "Waktu selesai jadwal ujian harus lebih besar dari waktu mulai." },
+        { status: 400 }
+      );
+    }
+
+    updates.starts_at = startsAtDate.toISOString();
+    updates.ends_at = endsAtDate.toISOString();
+
+    let sessionQuery = admin
+      .from("exam_sessions")
+      .update({
+        starts_at: startsAtDate.toISOString(),
+        ends_at: endsAtDate.toISOString(),
+      })
+      .eq("exam_id", id);
+
+    if (parsed.data.session_id) {
+      sessionQuery = sessionQuery.eq("id", parsed.data.session_id);
+    }
+    await sessionQuery;
   }
 
   const { data: updated, error } = await admin

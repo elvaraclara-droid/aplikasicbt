@@ -1,5 +1,6 @@
 import { describe, it, expect } from "vitest";
 import {
+  assertTokenTimeWindow,
   generateSecureExamToken,
   hashExamToken,
   maskTokenHint,
@@ -40,5 +41,33 @@ describe("Token Security & CSPRNG", () => {
     const masked = maskTokenHint(raw);
     expect(masked).toHaveLength(8);
     expect(masked.slice(2, 6)).toBe("****");
+  });
+
+  it("rejects inverted or already-expired token windows while accepting valid active ranges", () => {
+    const fixedNow = new Date("2026-11-29T03:25:00.000Z"); // 11:25 WITA
+
+    expect(() =>
+      assertTokenTimeWindow(
+        "2026-11-29T03:20:00.000Z",
+        "2026-11-29T06:25:00.000Z",
+        fixedNow
+      )
+    ).not.toThrow();
+
+    expect(() =>
+      assertTokenTimeWindow(
+        "2026-11-28T19:16:00.000Z",
+        "2026-11-28T22:21:00.000Z",
+        fixedNow
+      )
+    ).toThrow(/terlewat/i);
+
+    expect(() =>
+      assertTokenTimeWindow(
+        "2026-11-29T05:00:00.000Z",
+        "2026-11-29T04:00:00.000Z",
+        fixedNow
+      )
+    ).toThrow(/lebih besar/i);
   });
 });

@@ -2,6 +2,7 @@ import "server-only";
 import { createSupabaseAdminClient } from "@/lib/supabase/admin";
 import { getServerEnv } from "@/lib/env";
 import {
+  assertTokenTimeWindow,
   generateSecureExamToken,
   hashExamToken,
   maskTokenHint,
@@ -26,9 +27,7 @@ export async function generateAutoExamToken(params: {
   const admin = createSupabaseAdminClient();
   const env = getServerEnv();
 
-  if (new Date(params.validUntil) <= new Date(params.validFrom)) {
-    throw new Error("Waktu kedaluwarsa token harus lebih besar dari waktu mulai.");
-  }
+  assertTokenTimeWindow(params.validFrom, params.validUntil);
 
   if (params.revokePrevious !== false) {
     await admin
@@ -124,9 +123,7 @@ export async function createManualExamToken(params: {
   if (!format.valid) {
     throw new Error(format.error);
   }
-  if (new Date(params.validUntil) <= new Date(params.validFrom)) {
-    throw new Error("Waktu kedaluwarsa token harus lebih besar dari waktu mulai.");
-  }
+  assertTokenTimeWindow(params.validFrom, params.validUntil);
 
   const admin = createSupabaseAdminClient();
   const env = getServerEnv();

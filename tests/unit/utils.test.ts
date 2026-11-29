@@ -1,5 +1,10 @@
 import { describe, it, expect } from "vitest";
-import { APP_AUTHOR_CREDIT, formatSecondsClock } from "@/lib/utils";
+import {
+  APP_AUTHOR_CREDIT,
+  formatSecondsClock,
+  toLocalDateInputValue,
+  toLocalDateTimeInputValue,
+} from "@/lib/utils";
 import { stripHtmlToPlainText } from "@/lib/security/html-sanitizer";
 
 describe("Utilities & Text Sanitization", () => {
@@ -19,5 +24,11 @@ describe("Utilities & Text Sanitization", () => {
     expect(stripHtmlToPlainText("<p>Hasil <b>2 + 2</b> adalah?</p>")).toBe(
       "Hasil 2 + 2 adalah?"
     );
+  });
+
+  it("formats local date and datetime-local strings without UTC offset drift", () => {
+    const sample = new Date(2026, 10, 29, 11, 25, 0); // Nov 29, 2026 11:25 local time
+    expect(toLocalDateInputValue(sample)).toBe("2026-11-29");
+    expect(toLocalDateTimeInputValue(sample)).toBe("2026-11-29T11:25");
   });
 });

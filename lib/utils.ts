@@ -28,3 +28,23 @@ export function formatDateTimeID(isoValue: string | null | undefined): string {
     minute: "2-digit",
   }).format(parsed);
 }
+
+/**
+ * Formats a Date in the runtime's local calendar date (`YYYY-MM-DD`) for `<input type="date">`.
+ */
+export function toLocalDateInputValue(date: Date = new Date()): string {
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
+}
+
+/**
+ * Formats a Date in local wall-clock time (`YYYY-MM-DDTHH:mm`) for `<input type="datetime-local">`,
+ * preventing UTC offsets (e.g. WIB/WITA/WIT) from shifting default inputs hours into the past.
+ */
+export function toLocalDateTimeInputValue(date: Date = new Date()): string {
+  const hours = String(date.getHours()).padStart(2, "0");
+  const minutes = String(date.getMinutes()).padStart(2, "0");
+  return `${toLocalDateInputValue(date)}T${hours}:${minutes}`;
+}

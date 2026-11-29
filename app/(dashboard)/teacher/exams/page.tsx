@@ -9,7 +9,11 @@ import { Button } from "@/components/ui/button";
 import { Input, Label, SelectNative } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
 import { DeleteExamButton } from "@/components/exams/delete-exam-button";
-import { formatDateTimeID } from "@/lib/utils";
+import {
+  formatDateTimeID,
+  toLocalDateInputValue,
+  toLocalDateTimeInputValue,
+} from "@/lib/utils";
 import type {
   ClassRef,
   ExamSessionSummary,
@@ -31,10 +35,10 @@ export default function TeacherExamsPage() {
   const [title, setTitle] = useState("");
   const [subjectId, setSubjectId] = useState("");
   const [classId, setClassId] = useState("");
-  const [examDate, setExamDate] = useState(new Date().toISOString().slice(0, 10));
-  const [startsAt, setStartsAt] = useState(new Date().toISOString().slice(0, 16));
-  const [endsAt, setEndsAt] = useState(
-    new Date(Date.now() + 3 * 3600_000).toISOString().slice(0, 16)
+  const [examDate, setExamDate] = useState(() => toLocalDateInputValue());
+  const [startsAt, setStartsAt] = useState(() => toLocalDateTimeInputValue());
+  const [endsAt, setEndsAt] = useState(() =>
+    toLocalDateTimeInputValue(new Date(Date.now() + 3 * 3600_000))
   );
   const [durationMinutes, setDurationMinutes] = useState(90);
   const [sessionCount, setSessionCount] = useState(1);
