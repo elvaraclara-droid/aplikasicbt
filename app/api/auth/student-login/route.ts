@@ -54,7 +54,7 @@ export async function POST(request: NextRequest) {
     ...result.data,
     redirectTo: result.data.mustChangePassword
       ? "/student/change-password"
-      : `/student/check-in?examId=${result.data.examId}&sessionId=${result.data.sessionId}`,
+      : `/student/check-in?examId=${result.data.examId}&sessionId=${result.data.sessionId}&verified=1&tokenId=${encodeURIComponent(result.data.tokenId)}`,
   });
 
   // Store HTTP-only active session marker & signed fast exam cookie

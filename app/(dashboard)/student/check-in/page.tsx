@@ -7,19 +7,23 @@ import { toast } from "sonner";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input, Label } from "@/components/ui/input";
-import type { StudentEnrollmentView } from "@/types/views";
+import type { StudentAttemptView, StudentEnrollmentView } from "@/types/views";
 
 function StudentCheckInContent() {
   const router = useRouter();
   const params = useSearchParams();
   const examIdParam = params.get("examId") || "";
   const sessionIdParam = params.get("sessionId") || "";
+  const verifiedParam = params.get("verified") === "1";
+  const tokenIdParam = params.get("tokenId") || "";
 
   const [enrollments, setEnrollments] = useState<StudentEnrollmentView[]>([]);
+  const [attempts, setAttempts] = useState<StudentAttemptView[]>([]);
   const [selectedExamId, setSelectedExamId] = useState(examIdParam);
   const [selectedSessionId, setSelectedSessionId] = useState(sessionIdParam);
   const [tokenInput, setTokenInput] = useState("");
   const [loading, setLoading] = useState(true);
+  const [redirectingExam, setRedirectingExam] = useState(false);
   const [submitting, setSubmitting] = useState(false);
 
   // Optional face verification (ONLY shown when exam.face_verification_enabled === true)
@@ -38,9 +42,41 @@ function StudentCheckInContent() {
     fetch("/api/exams")
       .then((r) => r.json())
       .then((data) => {
-        const list = data.enrollments || [];
+        const list: StudentEnrollmentView[] = data.enrollments || [];
+        const attemptList: StudentAttemptView[] = data.attempts || [];
         setEnrollments(list);
-        if (!selectedExamId && list.length > 0) {
+        setAttempts(attemptList);
+
+        const openAttempts = attemptList.filter(
+          (a) => !["SUBMITTED", "TERMINATED"].includes(a.status)
+        );
+        const preferredOpenAttempt =
+          (examIdParam && openAttempts.find((a) => a.exam_id === examIdParam)) ||
+          openAttempts[0];
+
+        if (preferredOpenAttempt) {
+          const enr = list.find((x) => x.exam_id === preferredOpenAttempt.exam_id);
+          const needsFace =
+            Boolean(enr?.exams?.face_verification_enabled) &&
+            !["verified", "manual_approved"].includes(
+              preferredOpenAttempt.face_verification_status || ""
+            );
+
+          setSelectedExamId(preferredOpenAttempt.exam_id);
+          setSelectedSessionId(preferredOpenAttempt.session_id);
+          setAttemptId(preferredOpenAttempt.id);
+
+          if (needsFace) {
+            setRequiresFace(true);
+            return;
+          }
+
+          setRedirectingExam(true);
+          router.replace(`/exam/${preferredOpenAttempt.id}`);
+          return;
+        }
+
+        if (!examIdParam && list.length > 0) {
           setSelectedExamId(list[0].exam_id);
           setSelectedSessionId(list[0].session_id);
         }
@@ -50,7 +86,7 @@ function StudentCheckInContent() {
     return () => {
       stopCameraStream();
     };
-  }, [selectedExamId]);
+  }, [examIdParam, router]);
 
   function stopCameraStream() {
     if (streamRef.current) {
@@ -60,15 +96,30 @@ function StudentCheckInContent() {
     setCameraActive(false);
   }
 
+  const isTokenPreVerifiedForSelectedExam =
+    verifiedParam && Boolean(examIdParam) && selectedExamId === examIdParam;
+
   async function handleValidateAndStart(e: React.FormEvent) {
     e.preventDefault();
     if (!selectedExamId || !selectedSessionId) {
       toast.error("Pilih ujian terlebih dahulu.");
       return;
     }
+
+    const activeAttempt = attempts.find(
+      (a) =>
+        a.exam_id === selectedExamId && !["SUBMITTED", "TERMINATED"].includes(a.status)
+    );
+    if (!activeAttempt && !isTokenPreVerifiedForSelectedExam && !tokenInput.trim()) {
+      toast.error("Masukkan token ujian terlebih dahulu.");
+      return;
+    }
+
     setSubmitting(true);
     try {
-      let tokenId: string | null = null;
+      let tokenId: string | null = isTokenPreVerifiedForSelectedExam
+        ? tokenIdParam || null
+        : null;
       if (tokenInput.trim()) {
         const tokRes = await fetch("/api/exams/validate-token", {
           method: "POST",
@@ -109,7 +160,7 @@ function StudentCheckInContent() {
         return;
       }
 
-      router.push(`/exam/${startData.attempt.id}`);
+      router.replace(`/exam/${startData.attempt.id}`);
     } catch {
       toast.error("Terjadi kesalahan saat memulai ujian.");
     } finally {
@@ -183,7 +234,7 @@ function StudentCheckInContent() {
       setFaceMessage(data.note || null);
       if (data.canEnterExam) {
         toast.success("Verifikasi tercatat. Memasuki ruang ujian...");
-        router.push(`/exam/${attemptId}`);
+        router.replace(`/exam/${attemptId}`);
       } else {
         toast.warning(data.note || "Silakan ulangi foto atau ajukan verifikasi Pengawas.");
       }
@@ -192,11 +243,13 @@ function StudentCheckInContent() {
     }
   }
 
-  if (loading) {
+  if (loading || redirectingExam) {
     return (
       <div className="flex items-center justify-center py-20 text-slate-500">
         <Loader2 className="mr-2 h-5 w-5 animate-spin" />
-        Memuat informasi ujian...
+        {redirectingExam
+          ? "Melanjutkan ruang ujian Anda..."
+          : "Memuat informasi ujian..."}
       </div>
     );
   }
@@ -247,21 +300,32 @@ function StudentCheckInContent() {
                 </div>
               )}
 
-              <div className="space-y-1.5">
-                <Label htmlFor="checkin-token">
-                  Token Ujian (isi jika diminta ulang / masuk dari portal)
-                </Label>
-                <div className="relative">
-                  <KeyRound className="absolute top-3 left-3 h-4 w-4 text-slate-400" />
-                  <Input
-                    id="checkin-token"
-                    className="pl-9 font-mono uppercase"
-                    placeholder="Masukkan token sesi"
-                    value={tokenInput}
-                    onChange={(e) => setTokenInput(e.target.value.toUpperCase())}
-                  />
+              {isTokenPreVerifiedForSelectedExam ? (
+                <div className="flex items-center gap-2 rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-xs font-medium text-emerald-800">
+                  <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-700" />
+                  <span>
+                    Token ujian sudah terverifikasi saat login — langsung klik tombol di bawah
+                    untuk mulai mengerjakan.
+                  </span>
                 </div>
-              </div>
+              ) : (
+                <div className="space-y-1.5">
+                  <Label htmlFor="checkin-token">Token Ujian Sesi</Label>
+                  <div className="relative">
+                    <KeyRound className="absolute top-3 left-3 h-4 w-4 text-slate-400" />
+                    <Input
+                      id="checkin-token"
+                      required
+                      minLength={6}
+                      maxLength={24}
+                      className="pl-9 font-mono uppercase"
+                      placeholder="Masukkan token sesi"
+                      value={tokenInput}
+                      onChange={(e) => setTokenInput(e.target.value.toUpperCase())}
+                    />
+                  </div>
+                </div>
+              )}
 
               <Button type="submit" className="w-full" disabled={submitting || !selectedExamId}>
                 {submitting ? (
@@ -344,7 +408,7 @@ function StudentCheckInContent() {
                   type="button"
                   variant="ghost"
                   disabled={submitting}
-                  onClick={() => router.push(`/exam/${attemptId}`)}
+                  onClick={() => router.replace(`/exam/${attemptId}`)}
                 >
                   Ajukan Verifikasi Manual Pengawas
                 </Button>

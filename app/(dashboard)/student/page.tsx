@@ -151,6 +151,8 @@ export default function StudentDashboardPage() {
                         </Link>
                       ) : examAttempt?.status === "SUBMITTED" && !enr.retake_allowed ? (
                         <Badge variant="success">Telah Dikirim</Badge>
+                      ) : examAttempt?.status === "TERMINATED" && !enr.retake_allowed ? (
+                        <Badge variant="danger">Dihentikan Pengawas</Badge>
                       ) : (
                         <Link
                           href={`/student/check-in?examId=${enr.exam_id}&sessionId=${enr.session_id}`}

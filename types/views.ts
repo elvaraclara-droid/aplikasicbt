@@ -78,6 +78,7 @@ export interface StudentAttemptView {
   session_id: string;
   attempt_number: number;
   status: AttemptStatus;
+  face_verification_status?: string;
   started_at: string | null;
   deadline_at: string | null;
   submitted_at: string | null;

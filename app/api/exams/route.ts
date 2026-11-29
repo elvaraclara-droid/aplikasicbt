@@ -35,7 +35,7 @@ export async function GET() {
 
     const { data: attempts } = await admin
       .from("exam_attempts")
-      .select("id, exam_id, session_id, attempt_number, status, started_at, deadline_at, submitted_at")
+      .select("id, exam_id, session_id, attempt_number, status, face_verification_status, started_at, deadline_at, submitted_at")
       .eq("student_id", student.id)
       .order("attempt_number", { ascending: false });
 

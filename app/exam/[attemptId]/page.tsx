@@ -201,6 +201,37 @@ export default function StudentExamPage() {
     loadExamData();
   }, [loadExamData]);
 
+  const examInProgress =
+    !loading &&
+    !loadError &&
+    !submittedInfo &&
+    attemptStatus !== "SUBMITTED" &&
+    attemptStatus !== "TERMINATED";
+
+  // Hold browser Back button and warn before leaving while exam is actively running
+  useEffect(() => {
+    if (!examInProgress) return;
+
+    window.history.pushState({ examLock: attemptId }, "", window.location.href);
+
+    const handlePopState = () => {
+      window.history.pushState({ examLock: attemptId }, "", window.location.href);
+      toast.info("Selesaikan dan kirim ujian terlebih dahulu sebelum keluar dari ruang ujian.");
+    };
+
+    const handleBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = "";
+    };
+
+    window.addEventListener("popstate", handlePopState);
+    window.addEventListener("beforeunload", handleBeforeUnload);
+    return () => {
+      window.removeEventListener("popstate", handlePopState);
+      window.removeEventListener("beforeunload", handleBeforeUnload);
+    };
+  }, [attemptId, examInProgress]);
+
   const toQueueItem = useCallback(
     (state: StudentSavedAnswerState): OfflineQueuedAnswer => ({
       queueKey: `${attemptId}:${state.question_id}`,
