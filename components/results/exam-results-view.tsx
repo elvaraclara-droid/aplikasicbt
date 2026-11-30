@@ -16,6 +16,10 @@ interface ExamResultRowView {
   manual_score: number;
   percentage: number;
   is_passed: boolean;
+  exam_attempts?: {
+    status?: string;
+    termination_reason?: string | null;
+  } | null;
   students?: {
     nis?: string;
     classes?: { name?: string } | null;
@@ -329,9 +333,14 @@ export function ExamResultsView({
                       </td>
                       <td className="p-3 font-bold">{r.percentage}%</td>
                       <td className="p-3">
-                        <Badge variant={r.is_passed ? "success" : "danger"}>
-                          {r.is_passed ? "LULUS" : "BELUM LULUS"}
-                        </Badge>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <Badge variant={r.is_passed ? "success" : "danger"}>
+                            {r.is_passed ? "LULUS" : "BELUM LULUS"}
+                          </Badge>
+                          {r.exam_attempts?.status === "TERMINATED" && (
+                            <Badge variant="warning">Dihentikan Pengawas</Badge>
+                          )}
+                        </div>
                       </td>
                     </tr>
                   ))}

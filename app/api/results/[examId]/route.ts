@@ -1,6 +1,7 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { requireRoleApi } from "@/lib/auth/session";
 import { createSupabaseAdminClient } from "@/lib/supabase/admin";
+import { reconcileExamAttemptsAndResults } from "@/services/exam-reconcile.service";
 
 export async function GET(
   _request: NextRequest,
@@ -25,11 +26,13 @@ export async function GET(
     return NextResponse.json({ error: "Akses ditolak" }, { status: 403 });
   }
 
+  await reconcileExamAttemptsAndResults(examId);
+
   const [{ data: results }, { data: manualQueue }, { data: answerDetails }, { data: examQuestions }] =
     await Promise.all([
       admin
         .from("exam_results")
-        .select("*, students(nis, nisn, class_id, classes(name), profiles!students_profile_id_fkey(full_name, username))")
+        .select("*, exam_attempts(status, termination_reason), students(nis, nisn, class_id, classes(name), profiles!students_profile_id_fkey(full_name, username))")
         .eq("exam_id", examId)
         .order("percentage", { ascending: false }),
       admin

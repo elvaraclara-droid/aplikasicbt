@@ -9,6 +9,7 @@ import {
   fitInsideBox,
   loadSchoolBranding,
 } from "@/lib/schools/logo";
+import { reconcileExamAttemptsAndResults } from "@/services/exam-reconcile.service";
 
 export async function GET(
   request: NextRequest,
@@ -32,9 +33,11 @@ export async function GET(
     return NextResponse.json({ error: "Forbidden" }, { status: 403 });
   }
 
+  await reconcileExamAttemptsAndResults(examId);
+
   const { data: results } = await admin
     .from("exam_results")
-    .select("*, students(nis, classes(name), profiles!students_profile_id_fkey(full_name))")
+    .select("*, exam_attempts(status), students(nis, classes(name), profiles!students_profile_id_fkey(full_name))")
     .eq("exam_id", examId)
     .order("percentage", { ascending: false });
 
@@ -44,6 +47,9 @@ export async function GET(
     total_score: number;
     percentage: number;
     is_passed: boolean;
+    exam_attempts?: {
+      status?: string;
+    } | null;
     students?: {
       nis?: string;
       classes?: { name?: string } | null;
@@ -51,17 +57,22 @@ export async function GET(
     } | null;
   }
 
-  const rows = ((results || []) as ExportResultRow[]).map((r, i: number) => ({
-    no: i + 1,
-    nis: r.students?.nis || "-",
-    nama: r.students?.profiles?.full_name || "Siswa",
-    kelas: r.students?.classes?.name || "-",
-    auto_score: Number(r.auto_score || 0),
-    manual_score: Number(r.manual_score || 0),
-    total_score: Number(r.total_score || 0),
-    percentage: Number(r.percentage || 0),
-    status: r.is_passed ? "LULUS" : "BELUM LULUS",
-  }));
+  const rows = ((results || []) as ExportResultRow[]).map((r, i: number) => {
+    const passLabel = r.is_passed ? "LULUS" : "BELUM LULUS";
+    const statusLabel =
+      r.exam_attempts?.status === "TERMINATED" ? `${passLabel} (DIHENTIKAN)` : passLabel;
+    return {
+      no: i + 1,
+      nis: r.students?.nis || "-",
+      nama: r.students?.profiles?.full_name || "Siswa",
+      kelas: r.students?.classes?.name || "-",
+      auto_score: Number(r.auto_score || 0),
+      manual_score: Number(r.manual_score || 0),
+      total_score: Number(r.total_score || 0),
+      percentage: Number(r.percentage || 0),
+      status: statusLabel,
+    };
+  });
 
   await admin.from("report_exports").insert({
     school_id: exam.school_id,

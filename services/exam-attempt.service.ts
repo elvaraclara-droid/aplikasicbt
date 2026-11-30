@@ -456,6 +456,7 @@ export async function submitStudentAttempt(params: {
     .from("exam_attempts")
     .update({
       status: "SUBMITTED",
+      connection_status: "offline",
       submitted_at: now.toISOString(),
       server_timestamp: now.toISOString(),
       updated_by: params.studentProfileId,

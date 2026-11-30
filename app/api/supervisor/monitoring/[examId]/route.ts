@@ -1,6 +1,8 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { requireRoleApi } from "@/lib/auth/session";
 import { createSupabaseAdminClient } from "@/lib/supabase/admin";
+import { deriveParticipantMonitoringViewState } from "@/lib/exam/monitoring-status";
+import { reconcileExamAttemptsAndResults } from "@/services/exam-reconcile.service";
 import type { AttemptStatus } from "@/types/database";
 
 export async function GET(
@@ -47,6 +49,8 @@ export async function GET(
   const statusFilter = request.nextUrl.searchParams.get("status");
   const search = request.nextUrl.searchParams.get("q")?.trim().toLowerCase() || "";
   const detailAttemptId = request.nextUrl.searchParams.get("attemptId");
+
+  await reconcileExamAttemptsAndResults(examId);
 
   const [{ data: enrollments }, { data: attempts }, { data: answerCounts }] =
     await Promise.all([
@@ -108,21 +112,16 @@ export async function GET(
   const now = Date.now();
   const participants = ((enrollments || []) as EnrollmentMonitoringRow[]).map((enr) => {
     const att = latestAttemptByStudent.get(enr.student_id);
-    let effectiveStatus: AttemptStatus = att ? att.status : "NOT_STARTED";
-    let connStatus: "online" | "offline" | "reconnecting" = att?.connection_status || "offline";
-
-    // Detect stale heartbeat (> 45s) as DISCONNECTED visually while preserving DB status
-    if (
-      att &&
-      !["SUBMITTED", "TERMINATED", "PAUSED", "LOCKED", "PENDING_SUPERVISOR_APPROVAL", "NOT_STARTED"].includes(att.status) &&
-      att.last_heartbeat_at &&
-      now - new Date(att.last_heartbeat_at).getTime() > 45_000
-    ) {
-      connStatus = "offline";
-      if (effectiveStatus === "NORMAL" || effectiveStatus === "RESUMED") {
-        effectiveStatus = "DISCONNECTED";
-      }
-    }
+    const derived = deriveParticipantMonitoringViewState({
+      attemptStatus: att ? att.status : "NOT_STARTED",
+      storedConnectionStatus: att?.connection_status ?? null,
+      lastHeartbeatAt: att?.last_heartbeat_at ?? null,
+      startedAt: att?.started_at ?? null,
+      examStatus: exam.status,
+      nowMs: now,
+    });
+    const effectiveStatus = derived.effectiveStatus;
+    const connStatus = derived.connectionStatus;
 
     return {
       attempt_id: att?.id || null,
@@ -157,7 +156,11 @@ export async function GET(
       ["NORMAL", "WARNING", "NEEDS_REVIEW", "RESUMED", "APPROVED_TO_RESUME"].includes(p.status)
     ).length,
     submitted: participants.filter((p) => p.status === "SUBMITTED").length,
-    disconnected: participants.filter((p) => p.status === "DISCONNECTED" || p.connection_status === "offline").length,
+    disconnected: participants.filter(
+      (p) =>
+        !["NOT_STARTED", "SUBMITTED", "TERMINATED"].includes(p.status) &&
+        (p.status === "DISCONNECTED" || p.connection_status === "offline")
+    ).length,
     warned: participants.filter((p) => p.status === "WARNING" || p.warning_count > 0).length,
     needsReview: participants.filter((p) => p.status === "NEEDS_REVIEW").length,
     paused: participants.filter((p) => p.status === "PAUSED" || p.status === "LOCKED").length,

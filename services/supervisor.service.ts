@@ -1,6 +1,7 @@
 import "server-only";
 import { createSupabaseAdminClient } from "@/lib/supabase/admin";
 import { recordAuditLog } from "@/lib/security/audit";
+import { gradeAttemptOnServer } from "@/services/grading.service";
 import type { AttemptStatus, UserRole } from "@/types/database";
 
 export type SupervisorActionCommand =
@@ -180,13 +181,14 @@ export async function executeSupervisorAction(params: {
     case "EXAM_TERMINATED": {
       statusAfter = "TERMINATED";
       updatePayload.status = "TERMINATED";
+      updatePayload.connection_status = "offline";
       updatePayload.terminated_at = now.toISOString();
       updatePayload.termination_reason = trimmedReason;
       break;
     }
   }
 
-  // Update attempt WITHOUT touching student_answers!
+  // Update attempt WITHOUT deleting student_answers!
   const { data: updatedAttempt, error: updErr } = await admin
     .from("exam_attempts")
     .update(updatePayload)
@@ -196,6 +198,14 @@ export async function executeSupervisorAction(params: {
 
   if (updErr || !updatedAttempt) {
     throw new Error(updErr?.message || "Gagal memperbarui status attempt.");
+  }
+
+  if (params.actionType === "EXAM_TERMINATED") {
+    await admin
+      .from("student_answers")
+      .update({ status: "locked" })
+      .eq("attempt_id", attempt.id);
+    await gradeAttemptOnServer(attempt.id);
   }
 
   // Record immutable supervisor action
