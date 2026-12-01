@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useCallback, useEffect, useRef, useState } from "react";
+import Link from "next/link";
 import { useParams } from "next/navigation";
 import {
   AlertTriangle,
@@ -11,6 +12,7 @@ import {
   Loader2,
   PauseCircle,
   PlayCircle,
+  Printer,
   RefreshCw,
   Search,
   ShieldAlert,
@@ -335,10 +337,18 @@ export default function SupervisorMonitoringRoomPage() {
             {exam?.subjects?.name} • {exam?.total_questions} soal • {exam?.duration_minutes} menit
           </p>
         </div>
-        <Button variant="outline" onClick={() => fetchMonitoring(selectedParticipant?.attempt_id)}>
-          <RefreshCw className="h-4 w-4" />
-          Muat Ulang
-        </Button>
+        <div className="flex flex-wrap gap-2">
+          <Link href={`/supervisor/attendance/${examId}`}>
+            <Button variant="outline">
+              <Printer className="h-4 w-4" />
+              Cetak Daftar Hadir
+            </Button>
+          </Link>
+          <Button variant="outline" onClick={() => fetchMonitoring(selectedParticipant?.attempt_id)}>
+            <RefreshCw className="h-4 w-4" />
+            Muat Ulang
+          </Button>
+        </div>
       </div>
 
       {/* All 10 Live Monitoring Summary Cards */}

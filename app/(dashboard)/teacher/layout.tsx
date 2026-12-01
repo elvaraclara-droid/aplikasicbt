@@ -1,5 +1,5 @@
 import { redirect } from "next/navigation";
-import { BookOpen, ClipboardList, LayoutDashboard } from "lucide-react";
+import { BookOpen, ClipboardList, LayoutDashboard, Printer } from "lucide-react";
 import { getAuthenticatedContext, getRoleHomePath } from "@/lib/auth/session";
 import { createSupabaseAdminClient } from "@/lib/supabase/admin";
 import { loadSchoolBranding } from "@/lib/schools/logo";
@@ -39,6 +39,11 @@ export default async function TeacherLayout({
           href: "/teacher/exams",
           label: "Ujian & Penilaian",
           icon: <ClipboardList className="h-4 w-4" />,
+        },
+        {
+          href: "/teacher/documents",
+          label: "Kartu & Absen",
+          icon: <Printer className="h-4 w-4" />,
         },
       ]}
     >

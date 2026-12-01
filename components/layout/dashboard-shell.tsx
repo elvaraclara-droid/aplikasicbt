@@ -154,9 +154,9 @@ export function DashboardShell({
   }
 
   return (
-    <div className="flex min-h-screen bg-slate-50">
+    <div className="flex min-h-screen bg-slate-50 print:block print:bg-white">
       {/* Desktop Sidebar */}
-      <aside className="hidden w-64 shrink-0 flex-col border-r border-slate-200 bg-white lg:flex">
+      <aside className="hidden w-64 shrink-0 flex-col border-r border-slate-200 bg-white lg:flex print:hidden">
         <div className="flex h-16 items-center gap-2.5 border-b border-slate-200 px-5">
           <AppLogo className="h-10 w-auto shrink-0" />
           <div>
@@ -248,7 +248,7 @@ export function DashboardShell({
 
       {/* Mobile Header + Drawer */}
       <div className="flex flex-1 flex-col">
-        <header className="flex h-14 items-center justify-between border-b border-slate-200 bg-white px-4 lg:hidden">
+        <header className="flex h-14 items-center justify-between border-b border-slate-200 bg-white px-4 lg:hidden print:hidden">
           <div className="flex min-w-0 items-center gap-2">
             <AppLogo className="h-9 w-auto shrink-0" />
             <SchoolLogo logoUrl={schoolLogoUrl} schoolName={schoolName} className="h-7 w-7" />
@@ -268,7 +268,7 @@ export function DashboardShell({
         </header>
 
         {mobileOpen && (
-          <div className="border-b border-slate-200 bg-white p-3 lg:hidden">
+          <div className="border-b border-slate-200 bg-white p-3 lg:hidden print:hidden">
             <div className="mb-2 flex items-center justify-between px-2">
               <div className="flex items-center gap-2">
                 <SchoolLogo logoUrl={schoolLogoUrl} schoolName={schoolName} className="h-8 w-8" />
@@ -334,9 +334,9 @@ export function DashboardShell({
           </div>
         )}
 
-        <main className="flex-1 p-4 sm:p-6 lg:p-8">{children}</main>
+        <main className="flex-1 p-4 sm:p-6 lg:p-8 print:p-0">{children}</main>
 
-        <footer className="border-t border-slate-200 bg-white px-4 py-3 text-center text-xs font-medium text-slate-500 sm:px-6 lg:px-8">
+        <footer className="border-t border-slate-200 bg-white px-4 py-3 text-center text-xs font-medium text-slate-500 sm:px-6 lg:px-8 print:hidden">
           {APP_AUTHOR_CREDIT}
         </footer>
       </div>

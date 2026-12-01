@@ -25,3 +25,25 @@ body {
   background-color: #f1f5f9;
   font-weight: 600;
 }
+
+@page {
+  size: A4 portrait;
+  margin: 10mm;
+}
+
+@media print {
+  body {
+    background-color: #ffffff !important;
+    color: #000000 !important;
+  }
+
+  .cbt-print-avoid-break {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+
+  .cbt-print-page-break {
+    break-after: page;
+    page-break-after: always;
+  }
+}

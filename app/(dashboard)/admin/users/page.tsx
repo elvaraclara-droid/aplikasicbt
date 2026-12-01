@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useCallback, useEffect, useRef, useState } from "react";
+import Link from "next/link";
 import { toast } from "sonner";
 import {
   AlertTriangle,
@@ -9,6 +10,7 @@ import {
   KeyRound,
   Loader2,
   Plus,
+  Printer,
   Search,
   Trash2,
   Upload,
@@ -422,6 +424,11 @@ export default function SchoolUsersManagementPage() {
               <Download className="h-4 w-4" /> Export Excel
             </Button>
           </a>
+          <Link href="/admin/documents">
+            <Button variant="outline" size="sm">
+              <Printer className="h-4 w-4" /> Cetak Kartu / Absen
+            </Button>
+          </Link>
           <label className="inline-flex cursor-pointer items-center gap-2 rounded-lg bg-blue-900 px-3 py-2 text-xs font-medium text-white hover:bg-blue-800">
             <Upload className="h-4 w-4" />
             {importing ? "Mengimpor..." : "Import Akun (.xlsx / .csv)"}

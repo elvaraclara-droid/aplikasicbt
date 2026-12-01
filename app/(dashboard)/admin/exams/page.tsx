@@ -322,6 +322,11 @@ export default function AdminExamsAndTokensPage() {
                   <Download className="h-3.5 w-3.5" /> Excel
                 </Button>
               </a>
+              <Link href={`/admin/documents?examId=${selectedExamId}`}>
+                <Button size="sm" variant="outline">
+                  <Printer className="h-3.5 w-3.5" /> Kartu & Absen
+                </Button>
+              </Link>
               <Link href={`/supervisor/monitoring/${selectedExamId}`}>
                 <Button size="sm">
                   <Eye className="h-3.5 w-3.5" /> Monitor

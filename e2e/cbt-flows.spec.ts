@@ -24,8 +24,10 @@ test.describe("CBT SMART EXAM — End-to-End Security, UI & Flows", () => {
     for (const protectedPath of [
       "/student",
       "/teacher",
+      "/teacher/documents",
       "/supervisor",
       "/admin",
+      "/admin/documents",
       "/super-admin",
     ]) {
       await page.goto(protectedPath);
@@ -38,6 +40,8 @@ test.describe("CBT SMART EXAM — End-to-End Security, UI & Flows", () => {
       "/api/questions",
       `/api/supervisor/monitoring/${fakeUuid}`,
       `/api/results/${fakeUuid}`,
+      "/api/documents/print?doc=cards",
+      "/api/documents/print?doc=attendance",
       "/api/cron/cleanup-face",
     ]) {
       const res = await request.get(apiPath);

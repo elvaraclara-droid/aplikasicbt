@@ -1,5 +1,5 @@
 import { redirect } from "next/navigation";
-import { BarChart3, Building, ClipboardList, LayoutDashboard, Users } from "lucide-react";
+import { BarChart3, Building, ClipboardList, LayoutDashboard, Printer, Users } from "lucide-react";
 import { getAuthenticatedContext, getRoleHomePath } from "@/lib/auth/session";
 import { createSupabaseAdminClient } from "@/lib/supabase/admin";
 import { loadSchoolBranding } from "@/lib/schools/logo";
@@ -44,6 +44,11 @@ export default async function SchoolAdminLayout({
           href: "/admin/exams",
           label: "Ujian, Token & Audit",
           icon: <ClipboardList className="h-4 w-4" />,
+        },
+        {
+          href: "/admin/documents",
+          label: "Kartu & Absen",
+          icon: <Printer className="h-4 w-4" />,
         },
         {
           href: "/admin/results",

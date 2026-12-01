@@ -3,7 +3,7 @@
 import React, { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import { toast } from "sonner";
-import { BarChart3, Loader2, Plus, Users } from "lucide-react";
+import { BarChart3, Loader2, Plus, Printer, Users } from "lucide-react";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input, Label, SelectNative } from "@/components/ui/input";
@@ -686,6 +686,11 @@ export default function TeacherExamsPage() {
                   </p>
                 </div>
                 <div className="flex flex-wrap gap-2">
+                  <Link href={`/teacher/documents?examId=${ex.id}`}>
+                    <Button size="sm" variant="outline">
+                      <Printer className="h-3.5 w-3.5" /> Kartu & Absen
+                    </Button>
+                  </Link>
                   <Link href={`/teacher/results/${ex.id}`}>
                     <Button size="sm" variant="outline">
                       <BarChart3 className="h-3.5 w-3.5" /> Hasil & Penilaian
