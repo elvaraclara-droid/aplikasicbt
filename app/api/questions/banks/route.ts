@@ -1,13 +1,21 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { z } from "zod";
 import { requireRoleApi } from "@/lib/auth/session";
+import {
+  canTeacherAccessSubject,
+  getTeacherScope,
+  resolveTargetSchoolId,
+} from "@/lib/auth/tenant-scope";
 import { createSupabaseAdminClient } from "@/lib/supabase/admin";
 
-export async function GET() {
+export async function GET(request: NextRequest) {
   const auth = await requireRoleApi(["teacher", "school_admin", "super_admin"]);
   if (!auth.ok) return auth.response;
 
-  const schoolId = auth.ctx.profile.school_id;
+  const schoolId = resolveTargetSchoolId(
+    auth.ctx,
+    request.nextUrl.searchParams.get("schoolId")
+  );
   if (!schoolId) {
     return NextResponse.json({ error: "school_id diperlukan" }, { status: 400 });
   }
@@ -20,24 +28,17 @@ export async function GET() {
     .order("created_at", { ascending: false });
 
   if (auth.ctx.profile.role === "teacher") {
-    const { data: teacher } = await admin
-      .from("teachers")
-      .select("id")
-      .eq("profile_id", auth.ctx.userId)
-      .maybeSingle();
-
-    if (teacher) {
-      const { data: assigned } = await admin
-        .from("teacher_subjects")
-        .select("subject_id")
-        .eq("teacher_id", teacher.id)
-        .eq("status", "active");
-      const subjectIds = (assigned || []).map((a) => a.subject_id);
-      if (subjectIds.length > 0) {
-        bankQuery = bankQuery.in("subject_id", subjectIds);
-      } else {
-        bankQuery = bankQuery.eq("teacher_id", teacher.id);
-      }
+    const scope = await getTeacherScope(admin, auth.ctx.userId);
+    if (scope.subjectIds.length > 0 && scope.teacherId) {
+      bankQuery = bankQuery.or(
+        `teacher_id.eq.${scope.teacherId},created_by.eq.${auth.ctx.userId},subject_id.in.(${scope.subjectIds.join(",")})`
+      );
+    } else if (scope.teacherId) {
+      bankQuery = bankQuery.or(
+        `teacher_id.eq.${scope.teacherId},created_by.eq.${auth.ctx.userId}`
+      );
+    } else {
+      bankQuery = bankQuery.eq("created_by", auth.ctx.userId);
     }
   }
 
@@ -57,6 +58,7 @@ export async function GET() {
 }
 
 const createSchema = z.object({
+  school_id: z.string().uuid().optional().nullable(),
   type: z.enum(["bank", "category"]),
   subject_id: z.string().uuid().optional(),
   class_id: z.string().uuid().optional().nullable(),
@@ -71,20 +73,38 @@ export async function POST(request: NextRequest) {
   const auth = await requireRoleApi(["teacher", "school_admin", "super_admin"]);
   if (!auth.ok) return auth.response;
 
-  const schoolId = auth.ctx.profile.school_id;
-  if (!schoolId) {
-    return NextResponse.json({ error: "school_id diperlukan" }, { status: 400 });
-  }
-
   const body = await request.json().catch(() => null);
   const parsed = createSchema.safeParse(body);
   if (!parsed.success) {
     return NextResponse.json({ error: "Input tidak valid" }, { status: 400 });
   }
 
+  const schoolId = resolveTargetSchoolId(auth.ctx, parsed.data.school_id);
+  if (!schoolId) {
+    return NextResponse.json({ error: "school_id diperlukan" }, { status: 400 });
+  }
+
   const admin = createSupabaseAdminClient();
 
   if (parsed.data.type === "category") {
+    if (parsed.data.subject_id) {
+      const { data: subj } = await admin
+        .from("subjects")
+        .select("id")
+        .eq("id", parsed.data.subject_id)
+        .eq("school_id", schoolId)
+        .maybeSingle();
+      if (!subj) {
+        return NextResponse.json({ error: "Mata pelajaran tidak valid untuk sekolah ini." }, { status: 403 });
+      }
+      if (!(await canTeacherAccessSubject(admin, auth.ctx, schoolId, parsed.data.subject_id))) {
+        return NextResponse.json(
+          { error: "Anda tidak memiliki penugasan untuk mata pelajaran ini." },
+          { status: 403 }
+        );
+      }
+    }
+
     const { data, error } = await admin
       .from("question_categories")
       .insert({
@@ -107,30 +127,36 @@ export async function POST(request: NextRequest) {
     );
   }
 
+  const [{ data: subj }, classCheck] = await Promise.all([
+    admin
+      .from("subjects")
+      .select("id")
+      .eq("id", parsed.data.subject_id)
+      .eq("school_id", schoolId)
+      .maybeSingle(),
+    parsed.data.class_id
+      ? admin.from("classes").select("id").eq("id", parsed.data.class_id).eq("school_id", schoolId).maybeSingle()
+      : Promise.resolve({ data: { id: "ok" } }),
+  ]);
+
+  if (!subj || !classCheck.data) {
+    return NextResponse.json(
+      { error: "Mata pelajaran atau kelas tidak valid untuk sekolah ini." },
+      { status: 403 }
+    );
+  }
+
+  if (!(await canTeacherAccessSubject(admin, auth.ctx, schoolId, parsed.data.subject_id))) {
+    return NextResponse.json(
+      { error: "Anda tidak memiliki penugasan untuk mata pelajaran ini." },
+      { status: 403 }
+    );
+  }
+
   let teacherId: string | null = null;
   if (auth.ctx.profile.role === "teacher") {
-    const { data: teacher } = await admin
-      .from("teachers")
-      .select("id")
-      .eq("profile_id", auth.ctx.userId)
-      .maybeSingle();
-    teacherId = teacher?.id ?? null;
-
-    if (teacherId) {
-      const { data: allowed } = await admin
-        .from("teacher_subjects")
-        .select("id")
-        .eq("teacher_id", teacherId)
-        .eq("subject_id", parsed.data.subject_id)
-        .eq("status", "active")
-        .maybeSingle();
-      if (!allowed) {
-        return NextResponse.json(
-          { error: "Anda tidak memiliki penugasan untuk mata pelajaran ini." },
-          { status: 403 }
-        );
-      }
-    }
+    const scope = await getTeacherScope(admin, auth.ctx.userId);
+    teacherId = scope.teacherId;
   }
 
   const { data: bank, error } = await admin

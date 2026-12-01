@@ -2,29 +2,17 @@
 
 import React, { useMemo } from "react";
 import katex from "katex";
+import { replaceMathDelimiters } from "@/lib/exam/math-scan";
 import { sanitizeRichHtml } from "@/lib/security/html-sanitizer";
 import { cn } from "@/lib/utils";
 
 function renderMathInlineAndBlock(html: string): string {
   const safeHtml = sanitizeRichHtml(html);
 
-  // Render block math $$...$$ first
-  const withBlockMath = safeHtml.replace(/\$\$([\s\S]+?)\$\$/g, (_match, expr) => {
+  return replaceMathDelimiters(safeHtml, (expr, displayMode) => {
     try {
-      return katex.renderToString(expr.trim(), {
-        displayMode: true,
-        throwOnError: false,
-      });
-    } catch {
-      return expr;
-    }
-  });
-
-  // Render inline math $...$
-  return withBlockMath.replace(/(?<!\\)\$([^$\n]+?)\$/g, (_match, expr) => {
-    try {
-      return katex.renderToString(expr.trim(), {
-        displayMode: false,
+      return katex.renderToString(expr, {
+        displayMode,
         throwOnError: false,
       });
     } catch {

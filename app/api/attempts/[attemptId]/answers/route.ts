@@ -1,6 +1,9 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { z } from "zod";
-import { requireFastStudentExamSession } from "@/lib/auth/session";
+import {
+  isAttemptSessionSuperseded,
+  requireFastStudentExamSession,
+} from "@/lib/auth/session";
 import { createSupabaseAdminClient } from "@/lib/supabase/admin";
 
 const singleAnswerSchema = z.object({
@@ -61,13 +64,56 @@ export async function POST(
 
   const { data: attempt } = await admin
     .from("exam_attempts")
-    .select("id, school_id, exam_id, session_id, student_id, status, deadline_at")
+    .select(
+      "id, school_id, exam_id, session_id, student_id, status, deadline_at, active_session_token_id"
+    )
     .eq("id", attemptId)
     .eq("student_id", student.id)
     .single();
 
   if (!attempt) {
     return NextResponse.json({ error: "Attempt tidak ditemukan" }, { status: 404 });
+  }
+
+  const [{ data: exam }, { data: session }] = await Promise.all([
+    admin
+      .from("exams")
+      .select("status, anti_cheat_config")
+      .eq("id", attempt.exam_id)
+      .maybeSingle(),
+    admin
+      .from("exam_sessions")
+      .select("status")
+      .eq("id", attempt.session_id)
+      .maybeSingle(),
+  ]);
+
+  const antiCheat = (exam?.anti_cheat_config || {}) as Record<string, unknown>;
+  const reqSessionTokenId =
+    auth.ctx.sessionTokenId || request.cookies.get("cbt_session_token_id")?.value || null;
+
+  if (
+    isAttemptSessionSuperseded({
+      attemptActiveSessionTokenId: attempt.active_session_token_id,
+      requestSessionTokenId: reqSessionTokenId,
+      allowMultipleSessions: Boolean(antiCheat.allow_multiple_sessions),
+    })
+  ) {
+    return NextResponse.json(
+      { error: "Sesi ujian telah diambil alih oleh perangkat lain." },
+      { status: 401 }
+    );
+  }
+
+  if (
+    exam?.status === "paused" ||
+    session?.status === "paused" ||
+    ["completed", "cancelled", "archived"].includes(exam?.status || "")
+  ) {
+    return NextResponse.json(
+      { error: `Ujian berstatus "${exam?.status}" dan tidak menerima perubahan jawaban.` },
+      { status: 409 }
+    );
   }
 
   if (
@@ -92,19 +138,25 @@ export async function POST(
 
   const items = "items" in parsed.data ? parsed.data.items : [parsed.data];
   const versionMap = new Map(items.map((item) => [item.questionId, item.answerVersion]));
+  const nowIso = now.toISOString();
 
-  const rpcItems = items.map((item) => ({
-    question_id: item.questionId,
-    selected_option_id: item.selectedOptionId ?? null,
-    selected_option_ids: item.selectedOptionIds ?? [],
-    statement_answers: item.statementAnswers ?? {},
-    essay_answer: item.essayAnswer ?? null,
-    is_flagged: item.isFlagged,
-    is_answered: item.isAnswered,
-    answer_version: item.answerVersion,
-    idempotency_key: item.idempotencyKey,
-    client_updated_at: item.clientUpdatedAt || now.toISOString(),
-  }));
+  const rpcItems = items.map((item) => {
+    const parsedTime = item.clientUpdatedAt ? new Date(item.clientUpdatedAt) : null;
+    const safeClientIso =
+      parsedTime && !Number.isNaN(parsedTime.getTime()) ? parsedTime.toISOString() : nowIso;
+    return {
+      question_id: item.questionId,
+      selected_option_id: item.selectedOptionId ?? null,
+      selected_option_ids: item.selectedOptionIds ?? [],
+      statement_answers: item.statementAnswers ?? {},
+      essay_answer: item.essayAnswer ?? null,
+      is_flagged: item.isFlagged,
+      is_answered: item.isAnswered,
+      answer_version: item.answerVersion,
+      idempotency_key: item.idempotencyKey,
+      client_updated_at: safeClientIso,
+    };
+  });
 
   const { data, error } = await admin.rpc("save_student_answers_batch", {
     p_school_id: attempt.school_id,
@@ -117,7 +169,12 @@ export async function POST(
   });
 
   if (error) {
-    return NextResponse.json({ error: error.message }, { status: 400 });
+    const isLockConflict =
+      /ATTEMPT_NOT_WRITABLE|EXAM_NOT_WRITABLE|ATTEMPT_DEADLINE_EXPIRED/i.test(error.message);
+    return NextResponse.json(
+      { error: error.message },
+      { status: isLockConflict ? 409 : 400 }
+    );
   }
 
   const savedRows = (Array.isArray(data) ? data : data ? [data] : []) as BatchSavedRow[];
@@ -141,7 +198,7 @@ export async function POST(
 
   return NextResponse.json({
     ok: true,
-    serverTimestamp: now.toISOString(),
+    serverTimestamp: nowIso,
     results: savedRows.map((row) => ({
       questionId: row.question_id,
       answer_id: row.answer_id,

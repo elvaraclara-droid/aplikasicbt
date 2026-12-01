@@ -17,6 +17,13 @@ export async function POST(request: NextRequest) {
   const auth = await requireRoleApi(["student"]);
   if (!auth.ok) return auth.response;
 
+  if (auth.ctx.profile.must_change_password) {
+    return NextResponse.json(
+      { error: "Silakan perbarui password sementara Anda terlebih dahulu di menu Keamanan Akun." },
+      { status: 403 }
+    );
+  }
+
   const body = await request.json().catch(() => null);
   const parsed = startSchema.safeParse(body);
   if (!parsed.success) {
@@ -24,7 +31,8 @@ export async function POST(request: NextRequest) {
   }
 
   try {
-    const sessionTokenId = request.cookies.get("cbt_session_token_id")?.value || null;
+    const sessionTokenId =
+      auth.ctx.sessionTokenId || request.cookies.get("cbt_session_token_id")?.value || null;
     const result = await startOrResumeExamAttempt({
       studentProfileId: auth.ctx.userId,
       examId: parsed.data.examId,

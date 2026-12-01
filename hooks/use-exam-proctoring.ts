@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState, useCallback } from "react";
+import { useEffect, useRef, useState, useCallback, useMemo } from "react";
 import { toast } from "sonner";
 import type { AntiCheatConfig, AttemptStatus, RiskLevel } from "@/types/database";
 
@@ -11,9 +11,16 @@ export function useExamProctoring(params: {
   onServerStatusUpdate: (status: AttemptStatus, riskLevel?: RiskLevel) => void;
 }) {
   const { attemptId, enabled, config, onServerStatusUpdate } = params;
+  const requireFullscreen = config.require_fullscreen !== false;
+  const detectTabSwitch = config.detect_tab_switch !== false;
+  const blockCopyPaste = config.block_copy_paste !== false;
+  const detectShortcuts = config.detect_shortcuts !== false;
+
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [supportsFullscreen, setSupportsFullscreen] = useState(true);
   const [warningBanner, setWarningBanner] = useState<string | null>(null);
   const tabLeftAtRef = useRef<number | null>(null);
+  const lastAwayReportedAtRef = useRef<number>(0);
 
   const reportEvent = useCallback(
     async (
@@ -37,6 +44,7 @@ export function useExamProctoring(params: {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ eventType, durationSeconds, metadata }),
+          keepalive: true,
         });
         if (res.ok) {
           const data = await res.json();
@@ -60,19 +68,28 @@ export function useExamProctoring(params: {
     try {
       if (document.documentElement.requestFullscreen && !document.fullscreenElement) {
         await document.documentElement.requestFullscreen();
+        setIsFullscreen(true);
       }
     } catch {
       // Browser may block fullscreen if not triggered by direct gesture
     }
   }, []);
 
+  const dismissWarning = useCallback(() => {
+    setWarningBanner(null);
+  }, []);
+
   useEffect(() => {
+    if (typeof document !== "undefined") {
+      setSupportsFullscreen(Boolean(document.documentElement?.requestFullscreen));
+      setIsFullscreen(Boolean(document.fullscreenElement));
+    }
     if (!enabled) return;
 
     const handleFullscreenChange = () => {
       const active = Boolean(document.fullscreenElement);
       setIsFullscreen(active);
-      if (!active && config.require_fullscreen !== false) {
+      if (!active && requireFullscreen) {
         setWarningBanner(
           "Anda keluar dari mode layar penuh. Kejadian ini tercatat untuk pemeriksaan Pengawas."
         );
@@ -82,37 +99,40 @@ export function useExamProctoring(params: {
     };
 
     const handleVisibilityChange = () => {
-      if (config.detect_tab_switch === false) return;
+      if (!detectTabSwitch) return;
       if (document.hidden) {
-        tabLeftAtRef.current = Date.now();
+        if (!tabLeftAtRef.current) {
+          tabLeftAtRef.current = Date.now();
+        }
       } else if (tabLeftAtRef.current) {
-        const awaySec = Math.max(
-          1,
-          Math.round((Date.now() - tabLeftAtRef.current) / 1000)
-        );
+        const now = Date.now();
+        const awaySec = Math.max(1, Math.round((now - tabLeftAtRef.current) / 1000));
         tabLeftAtRef.current = null;
-        setWarningBanner(
-          `Perpindahan tab terdeteksi (${awaySec} detik). Mohon tetap berada di halaman ujian.`
-        );
-        reportEvent("TAB_SWITCH", awaySec);
+        if (now - lastAwayReportedAtRef.current >= 500) {
+          lastAwayReportedAtRef.current = now;
+          setWarningBanner(
+            `Perpindahan tab terdeteksi (${awaySec} detik). Mohon tetap berada di halaman ujian.`
+          );
+          reportEvent("TAB_SWITCH", awaySec);
+        }
       }
     };
 
     const handleWindowBlur = () => {
-      if (config.detect_tab_switch === false) return;
+      if (!detectTabSwitch) return;
       if (!tabLeftAtRef.current) {
         tabLeftAtRef.current = Date.now();
       }
     };
 
     const handleWindowFocus = () => {
+      if (!detectTabSwitch) return;
       if (tabLeftAtRef.current && !document.hidden) {
-        const awaySec = Math.max(
-          1,
-          Math.round((Date.now() - tabLeftAtRef.current) / 1000)
-        );
+        const now = Date.now();
+        const awaySec = Math.max(1, Math.round((now - tabLeftAtRef.current) / 1000));
         tabLeftAtRef.current = null;
-        if (awaySec >= 2) {
+        if (awaySec >= 2 && now - lastAwayReportedAtRef.current >= 500) {
+          lastAwayReportedAtRef.current = now;
           reportEvent("WINDOW_BLUR", awaySec);
         }
       }
@@ -125,7 +145,7 @@ export function useExamProctoring(params: {
     };
 
     const handleCopy = (e: ClipboardEvent) => {
-      if (config.block_copy_paste === false) return;
+      if (!blockCopyPaste) return;
       if (!isEditableTarget(e.target)) {
         e.preventDefault();
         toast.warning("Salin teks soal dinonaktifkan selama ujian.");
@@ -134,7 +154,7 @@ export function useExamProctoring(params: {
     };
 
     const handleCut = (e: ClipboardEvent) => {
-      if (config.block_copy_paste === false) return;
+      if (!blockCopyPaste) return;
       if (!isEditableTarget(e.target)) {
         e.preventDefault();
         reportEvent("CUT_ATTEMPT");
@@ -142,14 +162,14 @@ export function useExamProctoring(params: {
     };
 
     const handlePaste = (e: ClipboardEvent) => {
-      if (config.block_copy_paste === false) return;
+      if (!blockCopyPaste) return;
       e.preventDefault();
       toast.warning("Tempel teks dari luar tidak diizinkan.");
       reportEvent("PASTE_ATTEMPT");
     };
 
     const handleContextMenu = (e: MouseEvent) => {
-      if (config.block_copy_paste === false) return;
+      if (!blockCopyPaste) return;
       if (!isEditableTarget(e.target)) {
         e.preventDefault();
         reportEvent("CONTEXT_MENU");
@@ -157,7 +177,7 @@ export function useExamProctoring(params: {
     };
 
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (config.detect_shortcuts === false) return;
+      if (!detectShortcuts) return;
       const key = e.key.toLowerCase();
       const isCtrlOrMeta = e.ctrlKey || e.metaKey;
 
@@ -196,13 +216,31 @@ export function useExamProctoring(params: {
       document.removeEventListener("contextmenu", handleContextMenu);
       window.removeEventListener("keydown", handleKeyDown);
     };
-  }, [enabled, config, reportEvent]);
-
-  return {
-    isFullscreen,
-    enterFullscreen,
-    warningBanner,
-    dismissWarning: () => setWarningBanner(null),
+  }, [
+    enabled,
+    requireFullscreen,
+    detectTabSwitch,
+    blockCopyPaste,
+    detectShortcuts,
     reportEvent,
-  };
+  ]);
+
+  return useMemo(
+    () => ({
+      isFullscreen,
+      supportsFullscreen,
+      enterFullscreen,
+      warningBanner,
+      dismissWarning,
+      reportEvent,
+    }),
+    [
+      isFullscreen,
+      supportsFullscreen,
+      enterFullscreen,
+      warningBanner,
+      dismissWarning,
+      reportEvent,
+    ]
+  );
 }

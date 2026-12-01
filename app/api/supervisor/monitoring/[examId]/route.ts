@@ -1,9 +1,15 @@
 import { NextResponse, type NextRequest } from "next/server";
+import { z } from "zod";
 import { requireRoleApi } from "@/lib/auth/session";
+import { verifySupervisorAssignedToExam } from "@/lib/auth/tenant-scope";
 import { createSupabaseAdminClient } from "@/lib/supabase/admin";
+import { fetchAllPagedRows } from "@/lib/supabase/paginate";
 import { deriveParticipantMonitoringViewState } from "@/lib/exam/monitoring-status";
 import { reconcileExamAttemptsAndResults } from "@/services/exam-reconcile.service";
 import type { AttemptStatus } from "@/types/database";
+
+const RECONCILE_COOLDOWN_MS = 15_000;
+const lastReconcileAtByExam = new Map<string, number>();
 
 export async function GET(
   request: NextRequest,
@@ -13,6 +19,10 @@ export async function GET(
   if (!auth.ok) return auth.response;
 
   const { examId } = await context.params;
+  if (!z.string().uuid().safeParse(examId).success) {
+    return NextResponse.json({ error: "ID ujian tidak valid" }, { status: 400 });
+  }
+
   const admin = createSupabaseAdminClient();
 
   const { data: exam } = await admin
@@ -30,14 +40,11 @@ export async function GET(
   }
 
   if (auth.ctx.profile.role === "supervisor") {
-    const { data: assignment } = await admin
-      .from("exam_supervisors")
-      .select("id, can_extend_time, can_terminate_attempt, can_approve_resume")
-      .eq("exam_id", examId)
-      .eq("supervisor_id", auth.ctx.userId)
-      .eq("status", "assigned")
-      .maybeSingle();
-
+    const assignment = await verifySupervisorAssignedToExam(
+      admin,
+      auth.ctx.userId,
+      examId
+    );
     if (!assignment) {
       return NextResponse.json(
         { error: "Anda tidak ditugaskan untuk mengawasi ujian ini." },
@@ -49,31 +56,16 @@ export async function GET(
   const statusFilter = request.nextUrl.searchParams.get("status");
   const search = request.nextUrl.searchParams.get("q")?.trim().toLowerCase() || "";
   const detailAttemptId = request.nextUrl.searchParams.get("attemptId");
+  const forceReconcile = request.nextUrl.searchParams.get("reconcile") === "1";
 
-  await reconcileExamAttemptsAndResults(examId);
-
-  const [{ data: enrollments }, { data: attempts }, { data: answerCounts }] =
-    await Promise.all([
-      admin
-        .from("exam_session_students")
-        .select("student_id, session_id, exam_sessions(name, session_number), students(id, nis, classes(name), profiles!students_profile_id_fkey(full_name, username))")
-        .eq("exam_id", examId)
-        .eq("status", "enrolled"),
-      admin
-        .from("exam_attempts")
-        .select("*")
-        .eq("exam_id", examId)
-        .order("attempt_number", { ascending: false }),
-      admin
-        .from("student_answers")
-        .select("attempt_id")
-        .eq("exam_id", examId)
-        .eq("is_answered", true),
-    ]);
-
-  const answeredPerAttempt = new Map<string, number>();
-  for (const row of answerCounts || []) {
-    answeredPerAttempt.set(row.attempt_id, (answeredPerAttempt.get(row.attempt_id) || 0) + 1);
+  const nowMs = Date.now();
+  const lastReconcileAt = lastReconcileAtByExam.get(examId) ?? 0;
+  if (forceReconcile || nowMs - lastReconcileAt >= RECONCILE_COOLDOWN_MS) {
+    if (lastReconcileAtByExam.size > 500) {
+      lastReconcileAtByExam.clear();
+    }
+    lastReconcileAtByExam.set(examId, nowMs);
+    await reconcileExamAttemptsAndResults(examId);
   }
 
   interface AttemptRow {
@@ -102,6 +94,59 @@ export async function GET(
     } | null;
   }
 
+  const [enrollments, attempts, rpcAnswered] = await Promise.all([
+    fetchAllPagedRows<EnrollmentMonitoringRow>((from, to) =>
+      admin
+        .from("exam_session_students")
+        .select("student_id, session_id, exam_sessions(name, session_number), students(id, nis, classes(name), profiles!students_profile_id_fkey(full_name, username))")
+        .eq("exam_id", examId)
+        .eq("status", "enrolled")
+        .order("id")
+        .range(from, to) as unknown as PromiseLike<{
+        data: EnrollmentMonitoringRow[] | null;
+        error: { message: string } | null;
+      }>
+    ),
+    fetchAllPagedRows<AttemptRow>((from, to) =>
+      admin
+        .from("exam_attempts")
+        .select("*")
+        .eq("exam_id", examId)
+        .order("attempt_number", { ascending: false })
+        .range(from, to) as unknown as PromiseLike<{
+        data: AttemptRow[] | null;
+        error: { message: string } | null;
+      }>
+    ),
+    admin.rpc("get_exam_answered_counts", { p_exam_id: examId }),
+  ]);
+
+  const answeredPerAttempt = new Map<string, number>();
+  if (!rpcAnswered.error && Array.isArray(rpcAnswered.data)) {
+    for (const row of rpcAnswered.data as Array<{
+      attempt_id: string;
+      answered_count: number | string;
+    }>) {
+      answeredPerAttempt.set(row.attempt_id, Number(row.answered_count || 0));
+    }
+  } else {
+    const fallbackAnswers = await fetchAllPagedRows<{ attempt_id: string }>((from, to) =>
+      admin
+        .from("student_answers")
+        .select("attempt_id")
+        .eq("exam_id", examId)
+        .eq("is_answered", true)
+        .order("id")
+        .range(from, to) as unknown as PromiseLike<{
+        data: Array<{ attempt_id: string }> | null;
+        error: { message: string } | null;
+      }>
+    );
+    for (const row of fallbackAnswers) {
+      answeredPerAttempt.set(row.attempt_id, (answeredPerAttempt.get(row.attempt_id) || 0) + 1);
+    }
+  }
+
   const latestAttemptByStudent = new Map<string, AttemptRow>();
   for (const att of (attempts || []) as AttemptRow[]) {
     if (!latestAttemptByStudent.has(att.student_id)) {
@@ -110,7 +155,7 @@ export async function GET(
   }
 
   const now = Date.now();
-  const participants = ((enrollments || []) as EnrollmentMonitoringRow[]).map((enr) => {
+  const participants = enrollments.map((enr) => {
     const att = latestAttemptByStudent.get(enr.student_id);
     const derived = deriveParticipantMonitoringViewState({
       attemptStatus: att ? att.status : "NOT_STARTED",
@@ -152,8 +197,11 @@ export async function GET(
   const summary = {
     totalRegistered: participants.length,
     loggedIn: participants.filter((p) => p.status !== "NOT_STARTED").length,
-    inProgress: participants.filter((p) =>
-      ["NORMAL", "WARNING", "NEEDS_REVIEW", "RESUMED", "APPROVED_TO_RESUME"].includes(p.status)
+    inProgress: participants.filter(
+      (p) =>
+        p.status !== "DISCONNECTED" &&
+        p.connection_status !== "offline" &&
+        ["NORMAL", "WARNING", "NEEDS_REVIEW", "RESUMED", "APPROVED_TO_RESUME"].includes(p.status)
     ).length,
     submitted: participants.filter((p) => p.status === "SUBMITTED").length,
     disconnected: participants.filter(
@@ -182,33 +230,54 @@ export async function GET(
   }
 
   let detail = null;
-  if (detailAttemptId) {
+  if (detailAttemptId && z.string().uuid().safeParse(detailAttemptId).success) {
     const [{ data: securityEvents }, { data: supervisorActions }, { data: faceRecords }] =
       await Promise.all([
         admin
           .from("exam_security_events")
           .select("*")
           .eq("attempt_id", detailAttemptId)
+          .eq("exam_id", examId)
+          .eq("school_id", exam.school_id)
           .order("server_timestamp", { ascending: false })
           .limit(50),
         admin
           .from("supervisor_actions")
           .select("*, profiles!supervisor_actions_supervisor_id_fkey(full_name)")
           .eq("attempt_id", detailAttemptId)
+          .eq("exam_id", examId)
+          .eq("school_id", exam.school_id)
           .order("server_timestamp", { ascending: false })
           .limit(50),
         admin
           .from("face_verification_records")
           .select("*")
           .eq("attempt_id", detailAttemptId)
+          .eq("exam_id", examId)
+          .eq("school_id", exam.school_id)
           .order("created_at", { ascending: false })
           .limit(5),
       ]);
 
+    const signedFaceRecords = await Promise.all(
+      (faceRecords || []).map(async (record) => {
+        if (!record.snapshot_storage_path || record.deleted_at) {
+          return { ...record, snapshot_signed_url: null };
+        }
+        const { data: signed } = await admin.storage
+          .from("student-uploads")
+          .createSignedUrl(record.snapshot_storage_path, 600);
+        return {
+          ...record,
+          snapshot_signed_url: signed?.signedUrl || null,
+        };
+      })
+    );
+
     detail = {
       securityEvents: securityEvents || [],
       supervisorActions: supervisorActions || [],
-      faceRecords: faceRecords || [],
+      faceRecords: signedFaceRecords,
     };
   }
 

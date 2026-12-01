@@ -2,14 +2,20 @@ import { NextResponse, type NextRequest } from "next/server";
 import ExcelJS from "exceljs";
 import { jsPDF } from "jspdf";
 import autoTable from "jspdf-autotable";
+import { z } from "zod";
 import { requireRoleApi } from "@/lib/auth/session";
+import { canTeacherAccessExam } from "@/lib/auth/tenant-scope";
+import { selectAuthoritativeResultPerStudent } from "@/lib/exam/retake-policy";
+import { buildCsvDocument, sanitizeSpreadsheetValue } from "@/lib/security/csv";
 import { createSupabaseAdminClient } from "@/lib/supabase/admin";
+import { fetchAllPagedRows } from "@/lib/supabase/paginate";
 import {
   downloadSchoolLogoAsset,
   fitInsideBox,
   loadSchoolBranding,
 } from "@/lib/schools/logo";
 import { reconcileExamAttemptsAndResults } from "@/services/exam-reconcile.service";
+import type { RetakePolicy } from "@/types/database";
 
 export async function GET(
   request: NextRequest,
@@ -19,35 +25,39 @@ export async function GET(
   if (!auth.ok) return auth.response;
 
   const { examId } = await context.params;
+  if (!z.string().uuid().safeParse(examId).success) {
+    return NextResponse.json({ error: "ID ujian tidak valid" }, { status: 400 });
+  }
+
   const format = request.nextUrl.searchParams.get("format") || "csv";
   const admin = createSupabaseAdminClient();
 
   const { data: exam } = await admin
     .from("exams")
-    .select("id, school_id, title, exam_date, subjects(name)")
+    .select("id, school_id, subject_id, created_by, title, exam_date, retake_policy, subjects(name)")
     .eq("id", examId)
     .single();
 
   if (!exam) return NextResponse.json({ error: "Ujian tidak ditemukan" }, { status: 404 });
-  if (auth.ctx.profile.role !== "super_admin" && exam.school_id !== auth.ctx.profile.school_id) {
+  if (!(await canTeacherAccessExam(admin, auth.ctx, exam))) {
     return NextResponse.json({ error: "Forbidden" }, { status: 403 });
   }
 
   await reconcileExamAttemptsAndResults(examId);
 
-  const { data: results } = await admin
-    .from("exam_results")
-    .select("*, exam_attempts(status), students(nis, classes(name), profiles!students_profile_id_fkey(full_name))")
-    .eq("exam_id", examId)
-    .order("percentage", { ascending: false });
-
   interface ExportResultRow {
+    student_id: string;
+    attempt_id: string;
     auto_score: number;
     manual_score: number;
     total_score: number;
     percentage: number;
     is_passed: boolean;
+    is_published?: boolean;
+    approved_at?: string | null;
+    created_at?: string;
     exam_attempts?: {
+      attempt_number?: number;
       status?: string;
     } | null;
     students?: {
@@ -57,7 +67,24 @@ export async function GET(
     } | null;
   }
 
-  const rows = ((results || []) as ExportResultRow[]).map((r, i: number) => {
+  const rawResults = await fetchAllPagedRows<ExportResultRow>((from, to) =>
+    admin
+      .from("exam_results")
+      .select("*, exam_attempts(attempt_number, status), students(nis, classes(name), profiles!students_profile_id_fkey(full_name))")
+      .eq("exam_id", examId)
+      .order("percentage", { ascending: false })
+      .range(from, to) as unknown as PromiseLike<{
+      data: ExportResultRow[] | null;
+      error: { message: string } | null;
+    }>
+  );
+
+  const authoritativeResults = selectAuthoritativeResultPerStudent(
+    rawResults,
+    (exam.retake_policy as RetakePolicy) || "best_score"
+  );
+
+  const rows = authoritativeResults.map((r, i: number) => {
     const passLabel = r.is_passed ? "LULUS" : "BELUM LULUS";
     const statusLabel =
       r.exam_attempts?.status === "TERMINATED" ? `${passLabel} (DIHENTIKAN)` : passLabel;
@@ -103,7 +130,15 @@ export async function GET(
       { header: "Persentase (%)", key: "percentage", width: 14 },
       { header: "Keterangan", key: "status", width: 14 },
     ];
-    rows.forEach((r) => ws.addRow(r));
+    rows.forEach((r) =>
+      ws.addRow({
+        ...r,
+        nis: sanitizeSpreadsheetValue(r.nis),
+        nama: sanitizeSpreadsheetValue(r.nama),
+        kelas: sanitizeSpreadsheetValue(r.kelas),
+        status: sanitizeSpreadsheetValue(r.status),
+      })
+    );
     const buf = await wb.xlsx.writeBuffer();
     return new NextResponse(Buffer.from(buf), {
       headers: {
@@ -182,12 +217,21 @@ export async function GET(
     });
   }
 
-  const header = "no,nis,nama,kelas,auto_score,manual_score,total_score,percentage,status";
-  const csvRows = rows.map(
-    (r) =>
-      `${r.no},"${r.nis}","${r.nama.replace(/"/g, '""')}","${r.kelas}",${r.auto_score},${r.manual_score},${r.total_score},${r.percentage},"${r.status}"`
+  const csvContent = buildCsvDocument(
+    ["no", "nis", "nama", "kelas", "auto_score", "manual_score", "total_score", "percentage", "status"],
+    rows.map((r) => [
+      r.no,
+      r.nis,
+      r.nama,
+      r.kelas,
+      r.auto_score,
+      r.manual_score,
+      r.total_score,
+      r.percentage,
+      r.status,
+    ])
   );
-  return new NextResponse([header, ...csvRows].join("\n"), {
+  return new NextResponse(csvContent, {
     headers: {
       "Content-Type": "text/csv; charset=utf-8",
       "Content-Disposition": `attachment; filename="hasil-ujian-${examId}.csv"`,

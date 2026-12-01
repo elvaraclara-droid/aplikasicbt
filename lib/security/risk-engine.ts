@@ -49,6 +49,7 @@ export interface RiskEvaluationResult {
   eventPoints: number;
   newRiskScore: number;
   newViolationCount: number;
+  effectiveViolationCount: number;
   newRiskLevel: RiskLevel;
   nextStatus: AttemptStatus | null;
   requiresSupervisorApproval: boolean;
@@ -59,10 +60,14 @@ export interface RiskEvaluationResult {
  * IMPORTANT POLICY:
  * - A single technical event NEVER auto-terminates or condemns a student.
  * - Escalation follows admin-configured thresholds and relies on human supervisor review.
+ * - When `violationsSinceLastResume` is supplied after a supervisor `RESUME_APPROVED`,
+ *   thresholds evaluate violations since the resume checkpoint so the student is not
+ *   re-locked immediately on a single event.
  */
 export function evaluateSecurityRisk(params: {
   currentRiskScore: number;
   currentViolationCount: number;
+  violationsSinceLastResume?: number | null;
   currentStatus: AttemptStatus;
   eventType: SecurityEventType;
   config: Partial<AntiCheatConfig>;
@@ -70,6 +75,7 @@ export function evaluateSecurityRisk(params: {
   const {
     currentRiskScore,
     currentViolationCount,
+    violationsSinceLastResume,
     currentStatus,
     eventType,
     config,
@@ -88,12 +94,21 @@ export function evaluateSecurityRisk(params: {
     ? currentViolationCount + 1
     : currentViolationCount;
 
+  const effectiveBase =
+    typeof violationsSinceLastResume === "number" && Number.isFinite(violationsSinceLastResume)
+      ? Math.max(0, violationsSinceLastResume)
+      : currentViolationCount;
+  const effectiveViolationCount = isViolation ? effectiveBase + 1 : effectiveBase;
+
   let newRiskLevel: RiskLevel = "LOW";
-  if (autoPauseThreshold > 0 && newViolationCount >= autoPauseThreshold) {
+  if (autoPauseThreshold > 0 && effectiveViolationCount >= autoPauseThreshold) {
     newRiskLevel = "CRITICAL";
-  } else if (newViolationCount >= reviewThreshold || eventType === "MULTI_SESSION_DETECTED") {
+  } else if (
+    effectiveViolationCount >= reviewThreshold ||
+    eventType === "MULTI_SESSION_DETECTED"
+  ) {
     newRiskLevel = "HIGH";
-  } else if (newViolationCount >= warningThreshold) {
+  } else if (effectiveViolationCount >= warningThreshold) {
     newRiskLevel = "MEDIUM";
   }
 
@@ -110,12 +125,12 @@ export function evaluateSecurityRisk(params: {
   let requiresSupervisorApproval = false;
 
   if (!protectedStates.includes(currentStatus) && isViolation) {
-    if (autoPauseThreshold > 0 && newViolationCount >= autoPauseThreshold) {
+    if (autoPauseThreshold > 0 && effectiveViolationCount >= autoPauseThreshold) {
       nextStatus = "PENDING_SUPERVISOR_APPROVAL";
       requiresSupervisorApproval = true;
-    } else if (newViolationCount >= reviewThreshold) {
+    } else if (effectiveViolationCount >= reviewThreshold) {
       nextStatus = "NEEDS_REVIEW";
-    } else if (newViolationCount >= warningThreshold) {
+    } else if (effectiveViolationCount >= warningThreshold && currentStatus !== "RESUMED") {
       nextStatus = "WARNING";
     }
   }
@@ -125,6 +140,7 @@ export function evaluateSecurityRisk(params: {
     eventPoints,
     newRiskScore,
     newViolationCount,
+    effectiveViolationCount,
     newRiskLevel,
     nextStatus,
     requiresSupervisorApproval,

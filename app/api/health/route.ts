@@ -16,12 +16,14 @@ export async function GET() {
         .from("system_settings")
         .select("key", { head: true, count: "exact" });
       if (error) {
-        dbError = error.message;
+        console.error("[HealthCheck] Database probe error:", error.message);
+        dbError = "Koneksi basis data gagal";
       } else {
         dbConnected = true;
       }
     } catch (err) {
-      dbError = (err as Error).message;
+      console.error("[HealthCheck] Unexpected error:", (err as Error).message);
+      dbError = "Kesalahan internal basis data";
     }
   }
 

@@ -12,6 +12,23 @@ import {
 import { recordAuditLog } from "@/lib/security/audit";
 import type { UserRole } from "@/types/database";
 
+async function assertSessionBelongsToExam(
+  admin: ReturnType<typeof createSupabaseAdminClient>,
+  examId: string,
+  sessionId: string
+): Promise<void> {
+  const { data: session } = await admin
+    .from("exam_sessions")
+    .select("id")
+    .eq("id", sessionId)
+    .eq("exam_id", examId)
+    .maybeSingle();
+
+  if (!session) {
+    throw new Error("Sesi ujian tidak valid untuk ujian yang dipilih.");
+  }
+}
+
 export async function generateAutoExamToken(params: {
   schoolId: string;
   examId: string;
@@ -28,22 +45,8 @@ export async function generateAutoExamToken(params: {
   const env = getServerEnv();
 
   assertTokenTimeWindow(params.validFrom, params.validUntil);
+  await assertSessionBelongsToExam(admin, params.examId, params.sessionId);
 
-  if (params.revokePrevious !== false) {
-    await admin
-      .from("exam_tokens")
-      .update({
-        status: "revoked",
-        revoked_at: new Date().toISOString(),
-        revoked_by: params.actorId,
-        revoke_reason: "Digantikan oleh regenerasi token baru",
-      })
-      .eq("exam_id", params.examId)
-      .eq("session_id", params.sessionId)
-      .eq("status", "active");
-  }
-
-  // Generate CSPRNG token and ensure no hash collision
   let rawToken = "";
   let tokenHash = "";
   for (let attempt = 0; attempt < 5; attempt++) {
@@ -76,11 +79,29 @@ export async function generateAutoExamToken(params: {
       created_by: params.actorId,
       updated_by: params.actorId,
     })
-    .select("id, exam_id, session_id, token_hint, generation_mode, usage_policy, max_uses, use_count, valid_from, valid_until, status, created_at")
+    .select(
+      "id, exam_id, session_id, token_hint, generation_mode, usage_policy, max_uses, use_count, valid_from, valid_until, status, created_at"
+    )
     .single();
 
   if (error || !inserted) {
     throw new Error(error?.message || "Gagal menyimpan token ujian.");
+  }
+
+  // Revoke prior active tokens AFTER inserting new one so failure never leaves zero tokens
+  if (params.revokePrevious !== false) {
+    await admin
+      .from("exam_tokens")
+      .update({
+        status: "revoked",
+        revoked_at: new Date().toISOString(),
+        revoked_by: params.actorId,
+        revoke_reason: "Digantikan oleh regenerasi token baru",
+      })
+      .eq("exam_id", params.examId)
+      .eq("session_id", params.sessionId)
+      .eq("status", "active")
+      .neq("id", inserted.id);
   }
 
   await recordAuditLog({
@@ -99,7 +120,6 @@ export async function generateAutoExamToken(params: {
     },
   });
 
-  // Plaintext token is returned ONCE right after creation and never stored/queried again
   return {
     tokenRecord: inserted,
     plaintextToken: rawToken,
@@ -127,8 +147,9 @@ export async function createManualExamToken(params: {
 
   const admin = createSupabaseAdminClient();
   const env = getServerEnv();
-  const tokenHash = hashExamToken(format.normalized, env.tokenHashPepper);
+  await assertSessionBelongsToExam(admin, params.examId, params.sessionId);
 
+  const tokenHash = hashExamToken(format.normalized, env.tokenHashPepper);
   const { data: duplicate } = await admin
     .from("exam_tokens")
     .select("id")
@@ -137,20 +158,6 @@ export async function createManualExamToken(params: {
 
   if (duplicate) {
     throw new Error("Token tersebut sudah terdaftar. Gunakan kombinasi token lain.");
-  }
-
-  if (params.revokePrevious) {
-    await admin
-      .from("exam_tokens")
-      .update({
-        status: "revoked",
-        revoked_at: new Date().toISOString(),
-        revoked_by: params.actorId,
-        revoke_reason: "Digantikan oleh input token manual baru",
-      })
-      .eq("exam_id", params.examId)
-      .eq("session_id", params.sessionId)
-      .eq("status", "active");
   }
 
   const tokenHint = maskTokenHint(format.normalized);
@@ -172,11 +179,28 @@ export async function createManualExamToken(params: {
       created_by: params.actorId,
       updated_by: params.actorId,
     })
-    .select("id, exam_id, session_id, token_hint, generation_mode, usage_policy, max_uses, use_count, valid_from, valid_until, status, created_at")
+    .select(
+      "id, exam_id, session_id, token_hint, generation_mode, usage_policy, max_uses, use_count, valid_from, valid_until, status, created_at"
+    )
     .single();
 
   if (error || !inserted) {
     throw new Error(error?.message || "Gagal menyimpan token manual.");
+  }
+
+  if (params.revokePrevious) {
+    await admin
+      .from("exam_tokens")
+      .update({
+        status: "revoked",
+        revoked_at: new Date().toISOString(),
+        revoked_by: params.actorId,
+        revoke_reason: "Digantikan oleh input token manual baru",
+      })
+      .eq("exam_id", params.examId)
+      .eq("session_id", params.sessionId)
+      .eq("status", "active")
+      .neq("id", inserted.id);
   }
 
   await recordAuditLog({

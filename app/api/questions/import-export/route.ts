@@ -1,6 +1,11 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { z } from "zod";
-import { requireRoleApi } from "@/lib/auth/session";
+import { requireRoleApi, type AuthenticatedContext } from "@/lib/auth/session";
+import {
+  canTeacherAccessSubject,
+  getTeacherScope,
+  resolveTargetSchoolId,
+} from "@/lib/auth/tenant-scope";
 import { createSupabaseAdminClient } from "@/lib/supabase/admin";
 import {
   sanitizeRichHtml,
@@ -12,6 +17,7 @@ import {
   type SchoolDocxHeader,
 } from "@/lib/questions/docx-template";
 import { parseQuestionsFromDocxBuffer } from "@/lib/questions/docx-parser";
+import { validateQuestionAnswerStructure } from "@/lib/questions/validation";
 import {
   downloadSchoolLogoAsset,
   loadSchoolBranding,
@@ -48,6 +54,7 @@ interface ImportableQuestionItem {
 }
 
 const jsonImportSchema = z.object({
+  school_id: z.string().uuid().optional().nullable(),
   bank_id: z.string().uuid(),
   subject_id: z.string().uuid(),
   questions: z.array(
@@ -67,8 +74,8 @@ const jsonImportSchema = z.object({
       options: z
         .array(
           z.object({
-            option_label: z.string(),
-            content_html: z.string(),
+            option_label: z.string().min(1).max(4),
+            content_html: z.string().min(1),
             is_correct: z.boolean(),
           })
         )
@@ -76,7 +83,7 @@ const jsonImportSchema = z.object({
       statements: z
         .array(
           z.object({
-            statement_html: z.string(),
+            statement_html: z.string().min(1),
             is_true: z.boolean(),
             weight: z.number().positive().default(1),
           })
@@ -88,51 +95,40 @@ const jsonImportSchema = z.object({
 
 async function verifyImportScope(params: {
   admin: ReturnType<typeof createSupabaseAdminClient>;
+  ctx: AuthenticatedContext;
   schoolId: string;
   bankId: string;
   subjectId: string;
-  role: string;
-  userId: string;
 }): Promise<NextResponse | null> {
-  const { admin, schoolId, bankId, subjectId, role, userId } = params;
+  const { admin, ctx, schoolId, bankId, subjectId } = params;
 
-  const { data: bank } = await admin
-    .from("question_banks")
-    .select("id")
-    .eq("id", bankId)
-    .eq("school_id", schoolId)
-    .maybeSingle();
+  const [{ data: bank }, { data: subj }] = await Promise.all([
+    admin
+      .from("question_banks")
+      .select("id")
+      .eq("id", bankId)
+      .eq("school_id", schoolId)
+      .maybeSingle(),
+    admin
+      .from("subjects")
+      .select("id")
+      .eq("id", subjectId)
+      .eq("school_id", schoolId)
+      .maybeSingle(),
+  ]);
 
-  if (!bank) {
+  if (!bank || !subj) {
     return NextResponse.json(
-      { error: "Bank soal tidak ditemukan pada sekolah ini." },
+      { error: "Bank soal atau mata pelajaran tidak ditemukan pada sekolah ini." },
       { status: 404 }
     );
   }
 
-  if (role === "teacher") {
-    const { data: teacher } = await admin
-      .from("teachers")
-      .select("id")
-      .eq("profile_id", userId)
-      .maybeSingle();
-
-    if (teacher) {
-      const { data: assigned } = await admin
-        .from("teacher_subjects")
-        .select("id")
-        .eq("teacher_id", teacher.id)
-        .eq("subject_id", subjectId)
-        .eq("status", "active")
-        .maybeSingle();
-
-      if (!assigned) {
-        return NextResponse.json(
-          { error: "Guru tidak memiliki kewenangan pada mata pelajaran ini." },
-          { status: 403 }
-        );
-      }
-    }
+  if (!(await canTeacherAccessSubject(admin, ctx, schoolId, subjectId))) {
+    return NextResponse.json(
+      { error: "Guru tidak memiliki kewenangan pada mata pelajaran ini." },
+      { status: 403 }
+    );
   }
 
   return null;
@@ -145,75 +141,115 @@ async function insertImportedQuestions(params: {
   subjectId: string;
   userId: string;
   items: ImportableQuestionItem[];
-}): Promise<number> {
+}): Promise<{ importedCount: number; skippedErrors: string[] }> {
   const { admin, schoolId, bankId, subjectId, userId, items } = params;
-  let importedCount = 0;
+  const limited = items.slice(0, 200);
+  const skippedErrors: string[] = [];
 
-  for (const item of items.slice(0, 200)) {
-    const stem = sanitizeRichHtml(item.stem_html);
-    const { data: q, error } = await admin
-      .from("questions")
-      .insert({
-        school_id: schoolId,
-        bank_id: bankId,
-        subject_id: subjectId,
-        question_type: item.question_type,
-        difficulty: item.difficulty,
-        topic: item.topic || null,
-        competency: item.competency || null,
-        stem_html: stem,
-        stem_plain: stripHtmlToPlainText(stem),
-        has_math: item.has_math,
-        default_weight: item.default_weight,
-        mcma_scoring_mode: item.mcma_scoring_mode || "partial_credit",
-        explanation_html: item.explanation_html
-          ? sanitizeRichHtml(item.explanation_html)
-          : null,
-        essay_rubric: item.essay_rubric || null,
-        status: "active",
-        created_by: userId,
-        updated_by: userId,
-      })
-      .select("id")
-      .single();
-
-    if (error || !q) continue;
-
-    if (
-      item.options?.length &&
-      ["single_choice", "mcma"].includes(item.question_type)
-    ) {
-      await admin.from("question_options").insert(
-        item.options.map((o, idx) => ({
-          school_id: schoolId,
-          question_id: q.id,
-          option_label: o.option_label.toUpperCase(),
-          content_html: sanitizeRichHtml(o.content_html),
-          is_correct: o.is_correct,
-          sort_order: idx,
-          created_by: userId,
-        }))
-      );
+  const validItems: ImportableQuestionItem[] = [];
+  limited.forEach((item, idx) => {
+    const structErr = validateQuestionAnswerStructure({
+      questionType: item.question_type,
+      options: item.options,
+      statements: item.statements,
+    });
+    if (structErr) {
+      skippedErrors.push(`Soal #${idx + 1}: ${structErr}`);
+      return;
     }
+    validItems.push(item);
+  });
 
-    if (item.statements?.length && item.question_type === "true_false") {
-      await admin.from("question_statements").insert(
-        item.statements.map((s, idx) => ({
-          school_id: schoolId,
-          question_id: q.id,
-          statement_html: sanitizeRichHtml(s.statement_html),
-          is_true: s.is_true,
-          weight: s.weight,
-          sort_order: idx,
-          created_by: userId,
-        }))
-      );
-    }
-
-    importedCount++;
+  if (validItems.length === 0) {
+    return { importedCount: 0, skippedErrors };
   }
 
-  return importedCount;
+  // Batch insert questions in chunks of 50 to eliminate 200+ sequential roundtrips
+  let importedCount = 0;
+  for (let start = 0; start < validItems.length; start += 50) {
+    const chunk = validItems.slice(start, start + 50);
+    const { data: insertedQuestions, error: qErr } = await admin
+      .from("questions")
+      .insert(
+        chunk.map((item) => {
+          const stem = sanitizeRichHtml(item.stem_html);
+          return {
+            school_id: schoolId,
+            bank_id: bankId,
+            subject_id: subjectId,
+            question_type: item.question_type,
+            difficulty: item.difficulty,
+            topic: item.topic || null,
+            competency: item.competency || null,
+            stem_html: stem,
+            stem_plain: stripHtmlToPlainText(stem),
+            has_math: item.has_math,
+            default_weight: item.default_weight,
+            mcma_scoring_mode: item.mcma_scoring_mode || "partial_credit",
+            explanation_html: item.explanation_html
+              ? sanitizeRichHtml(item.explanation_html)
+              : null,
+            essay_rubric: item.essay_rubric || null,
+            status: "active",
+            created_by: userId,
+            updated_by: userId,
+          };
+        })
+      )
+      .select("id");
+
+    if (qErr || !insertedQuestions) {
+      skippedErrors.push(qErr?.message || "Gagal menyimpan batch soal.");
+      continue;
+    }
+
+    const optionRows: Array<Record<string, unknown>> = [];
+    const statementRows: Array<Record<string, unknown>> = [];
+
+    insertedQuestions.forEach((qRow, idx) => {
+      const source = chunk[idx];
+      if (!source) return;
+      if (source.options?.length && ["single_choice", "mcma"].includes(source.question_type)) {
+        source.options.forEach((o, optIdx) => {
+          optionRows.push({
+            school_id: schoolId,
+            question_id: qRow.id,
+            option_label: o.option_label.toUpperCase(),
+            content_html: sanitizeRichHtml(o.content_html),
+            is_correct: o.is_correct,
+            sort_order: optIdx,
+            created_by: userId,
+          });
+        });
+      }
+      if (source.statements?.length && source.question_type === "true_false") {
+        source.statements.forEach((s, stmtIdx) => {
+          statementRows.push({
+            school_id: schoolId,
+            question_id: qRow.id,
+            statement_html: sanitizeRichHtml(s.statement_html),
+            is_true: s.is_true,
+            weight: s.weight,
+            sort_order: stmtIdx,
+            created_by: userId,
+          });
+        });
+      }
+    });
+
+    await Promise.all([
+      optionRows.length > 0
+        ? admin.from("question_options").insert(optionRows)
+        : Promise.resolve(),
+      statementRows.length > 0
+        ? admin.from("question_statements").insert(statementRows)
+        : Promise.resolve(),
+    ]);
+
+    importedCount += insertedQuestions.length;
+  }
+
+  return { importedCount, skippedErrors };
 }
 
 export async function GET(request: NextRequest) {
@@ -251,7 +287,10 @@ export async function GET(request: NextRequest) {
     });
   }
 
-  const schoolId = auth.ctx.profile.school_id;
+  const schoolId = resolveTargetSchoolId(
+    auth.ctx,
+    request.nextUrl.searchParams.get("schoolId")
+  );
   if (!schoolId) {
     return NextResponse.json({ error: "school_id diperlukan" }, { status: 400 });
   }
@@ -265,6 +304,17 @@ export async function GET(request: NextRequest) {
     )
     .eq("school_id", schoolId)
     .eq("status", "active");
+
+  if (auth.ctx.profile.role === "teacher") {
+    const scope = await getTeacherScope(admin, auth.ctx.userId);
+    if (scope.subjectIds.length > 0) {
+      query = query.or(
+        `created_by.eq.${auth.ctx.userId},subject_id.in.(${scope.subjectIds.join(",")})`
+      );
+    } else {
+      query = query.eq("created_by", auth.ctx.userId);
+    }
+  }
 
   if (bankId) query = query.eq("bank_id", bankId);
   const { data, error } = await query;
@@ -289,11 +339,6 @@ export async function POST(request: NextRequest) {
   const auth = await requireRoleApi(["teacher", "school_admin", "super_admin"]);
   if (!auth.ok) return auth.response;
 
-  const schoolId = auth.ctx.profile.school_id;
-  if (!schoolId) {
-    return NextResponse.json({ error: "school_id diperlukan" }, { status: 400 });
-  }
-
   const admin = createSupabaseAdminClient();
   const contentType = request.headers.get("content-type") || "";
 
@@ -302,6 +347,12 @@ export async function POST(request: NextRequest) {
     const file = formData?.get("file");
     const bankIdRaw = formData?.get("bank_id");
     const subjectIdRaw = formData?.get("subject_id");
+    const schoolIdRaw = formData?.get("school_id") as string | null;
+
+    const schoolId = resolveTargetSchoolId(auth.ctx, schoolIdRaw);
+    if (!schoolId) {
+      return NextResponse.json({ error: "school_id diperlukan" }, { status: 400 });
+    }
 
     const idsSchema = z.object({
       bank_id: z.string().uuid(),
@@ -335,11 +386,10 @@ export async function POST(request: NextRequest) {
 
     const scopeErr = await verifyImportScope({
       admin,
+      ctx: auth.ctx,
       schoolId,
       bankId: idsParsed.data.bank_id,
       subjectId: idsParsed.data.subject_id,
-      role: auth.ctx.profile.role,
-      userId: auth.ctx.userId,
     });
     if (scopeErr) return scopeErr;
 
@@ -359,7 +409,7 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    const importedCount = await insertImportedQuestions({
+    const { importedCount, skippedErrors } = await insertImportedQuestions({
       admin,
       schoolId,
       bankId: idsParsed.data.bank_id,
@@ -367,6 +417,8 @@ export async function POST(request: NextRequest) {
       userId: auth.ctx.userId,
       items: parsedDocx.questions,
     });
+
+    const combinedErrors = [...parsedDocx.errors, ...skippedErrors];
 
     await recordAuditLog({
       schoolId,
@@ -378,7 +430,7 @@ export async function POST(request: NextRequest) {
       metadata: {
         fileName: file.name,
         importedCount,
-        skippedCount: parsedDocx.errors.length,
+        skippedCount: combinedErrors.length,
       },
     });
 
@@ -386,8 +438,8 @@ export async function POST(request: NextRequest) {
       ok: true,
       format: "docx",
       importedCount,
-      skippedCount: parsedDocx.errors.length,
-      errors: parsedDocx.errors,
+      skippedCount: combinedErrors.length,
+      errors: combinedErrors,
       warnings: parsedDocx.warnings,
     });
   }
@@ -401,17 +453,21 @@ export async function POST(request: NextRequest) {
     );
   }
 
+  const schoolId = resolveTargetSchoolId(auth.ctx, parsed.data.school_id);
+  if (!schoolId) {
+    return NextResponse.json({ error: "school_id diperlukan" }, { status: 400 });
+  }
+
   const scopeErr = await verifyImportScope({
     admin,
+    ctx: auth.ctx,
     schoolId,
     bankId: parsed.data.bank_id,
     subjectId: parsed.data.subject_id,
-    role: auth.ctx.profile.role,
-    userId: auth.ctx.userId,
   });
   if (scopeErr) return scopeErr;
 
-  const importedCount = await insertImportedQuestions({
+  const { importedCount, skippedErrors } = await insertImportedQuestions({
     admin,
     schoolId,
     bankId: parsed.data.bank_id,
@@ -419,6 +475,13 @@ export async function POST(request: NextRequest) {
     userId: auth.ctx.userId,
     items: parsed.data.questions,
   });
+
+  if (importedCount === 0 && skippedErrors.length > 0) {
+    return NextResponse.json(
+      { error: skippedErrors[0], errors: skippedErrors },
+      { status: 400 }
+    );
+  }
 
   await recordAuditLog({
     schoolId,
@@ -430,5 +493,11 @@ export async function POST(request: NextRequest) {
     metadata: { importedCount },
   });
 
-  return NextResponse.json({ ok: true, format: "json", importedCount });
+  return NextResponse.json({
+    ok: true,
+    format: "json",
+    importedCount,
+    skippedCount: skippedErrors.length,
+    errors: skippedErrors,
+  });
 }

@@ -20,6 +20,13 @@ export async function POST(request: NextRequest) {
   const auth = await requireRoleApi(["student"]);
   if (!auth.ok) return auth.response;
 
+  if (auth.ctx.profile.must_change_password) {
+    return NextResponse.json(
+      { error: "Silakan perbarui password sementara Anda terlebih dahulu." },
+      { status: 403 }
+    );
+  }
+
   const body = await request.json().catch(() => null);
   const parsed = validateSchema.safeParse(body);
   if (!parsed.success) {
@@ -29,12 +36,12 @@ export async function POST(request: NextRequest) {
   const admin = createSupabaseAdminClient();
   const { data: student } = await admin
     .from("students")
-    .select("id, school_id")
+    .select("id, school_id, status")
     .eq("profile_id", auth.ctx.userId)
     .single();
 
-  if (!student) {
-    return NextResponse.json({ error: "Siswa tidak ditemukan" }, { status: 404 });
+  if (!student || student.status !== "active") {
+    return NextResponse.json({ error: "Siswa tidak aktif" }, { status: 403 });
   }
 
   const rateKey = `validate_token:${student.id}`;
@@ -54,15 +61,59 @@ export async function POST(request: NextRequest) {
 
   const env = getServerEnv();
   const tokenHash = hashExamToken(fmt.normalized, env.tokenHashPepper);
-  const { data: tokenRow } = await admin
-    .from("exam_tokens")
-    .select("id, status, valid_from, valid_until, usage_policy, max_uses, use_count")
-    .eq("exam_id", parsed.data.examId)
-    .eq("session_id", parsed.data.sessionId)
-    .eq("token_hash", tokenHash)
-    .maybeSingle();
+
+  const [{ data: enrollment }, { data: exam }, { data: session }, { data: tokenRow }] =
+    await Promise.all([
+      admin
+        .from("exam_session_students")
+        .select("id, status")
+        .eq("exam_id", parsed.data.examId)
+        .eq("session_id", parsed.data.sessionId)
+        .eq("student_id", student.id)
+        .maybeSingle(),
+      admin
+        .from("exams")
+        .select("id, school_id, status")
+        .eq("id", parsed.data.examId)
+        .maybeSingle(),
+      admin
+        .from("exam_sessions")
+        .select("id, status, starts_at, ends_at")
+        .eq("id", parsed.data.sessionId)
+        .eq("exam_id", parsed.data.examId)
+        .maybeSingle(),
+      admin
+        .from("exam_tokens")
+        .select("id, school_id, status, valid_from, valid_until, usage_policy, max_uses, use_count")
+        .eq("exam_id", parsed.data.examId)
+        .eq("session_id", parsed.data.sessionId)
+        .eq("school_id", student.school_id)
+        .eq("token_hash", tokenHash)
+        .maybeSingle(),
+    ]);
+
+  if (!exam || exam.school_id !== student.school_id || !session || !enrollment || enrollment.status !== "enrolled") {
+    return NextResponse.json(
+      { error: "Anda tidak terdaftar pada ujian dan sesi ini." },
+      { status: 403 }
+    );
+  }
 
   const now = new Date();
+  if (!["scheduled", "active"].includes(exam.status) || !["scheduled", "active"].includes(session.status)) {
+    return NextResponse.json(
+      { error: "Ujian atau sesi belum aktif untuk menerima token." },
+      { status: 403 }
+    );
+  }
+
+  if (now < new Date(session.starts_at) || now > new Date(session.ends_at)) {
+    return NextResponse.json(
+      { error: "Di luar jadwal waktu sesi ujian yang ditentukan." },
+      { status: 403 }
+    );
+  }
+
   if (
     !tokenRow ||
     tokenRow.status !== "active" ||

@@ -2,6 +2,7 @@
 
 import React, { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
+import { toast } from "sonner";
 import { BarChart3, Download, Loader2, Search } from "lucide-react";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -12,21 +13,33 @@ import type { ExamSummary } from "@/types/views";
 
 export default function AdminExamResultsHubPage() {
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [exams, setExams] = useState<ExamSummary[]>([]);
   const [search, setSearch] = useState("");
 
   const loadExams = useCallback(async () => {
     try {
       const res = await fetch("/api/exams");
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        const message = data.error || "Gagal memuat daftar ujian";
+        setLoadError(message);
+        toast.error(message);
+        return;
+      }
+      setLoadError(null);
       setExams(data.exams || []);
+    } catch {
+      const message = "Koneksi gagal saat memuat daftar ujian.";
+      setLoadError(message);
+      toast.error(message);
     } finally {
       setLoading(false);
     }
   }, []);
 
   useEffect(() => {
-    loadExams();
+    void loadExams();
   }, [loadExams]);
 
   const needle = search.trim().toLowerCase();
@@ -60,6 +73,15 @@ export default function AdminExamResultsHubPage() {
           <Button variant="outline">Kontrol Ujian & Token</Button>
         </Link>
       </div>
+
+      {loadError && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs text-rose-800">
+          <span>{loadError}</span>
+          <Button size="sm" variant="outline" onClick={() => void loadExams()}>
+            Coba Lagi
+          </Button>
+        </div>
+      )}
 
       <div className="relative max-w-md">
         <Search className="absolute top-2.5 left-3 h-4 w-4 text-slate-400" />

@@ -3,6 +3,7 @@ import fs from "fs";
 import path from "path";
 import { sanitizeRichHtml } from "@/lib/security/html-sanitizer";
 import { sanitizeAuditMetadata } from "@/lib/security/audit-sanitizer";
+import { sanitizeCsvCell, sanitizeSpreadsheetValue } from "@/lib/security/csv";
 
 function walkFiles(dir: string): string[] {
   const results: string[] = [];
@@ -16,15 +17,43 @@ function walkFiles(dir: string): string[] {
 }
 
 describe("Security Controls: XSS, Secret Isolation & Answer Key Protection", () => {
-  it("strips dangerous XSS payloads while keeping safe question HTML", () => {
+  it("strips dangerous XSS, mXSS, encoded URI, and SVG payloads while keeping safe question HTML", () => {
     const payload =
-      '<p>Hitung hasil:</p><script>alert(1)</script><img src="x" onerror="fetch(\'evil\')" /><a href="javascript:alert(2)">link</a><table><tr><th>A</th></tr><tr><td>1</td></tr></table>';
+      '<p>Hitung hasil:</p><script>if (1 < 2) alert(1)</script><img src="x" onerror="fetch(\'evil\')" /><a href="&#x6A;avascript:alert(2)">link</a><a href="data:image/svg+xml,<svg onload=alert(3)>">svg</a><table><tr><th>A</th></tr><tr><td>1</td></tr></table>';
     const sanitized = sanitizeRichHtml(payload);
     expect(sanitized).not.toContain("<script");
+    expect(sanitized).not.toContain("<svg");
     expect(sanitized).not.toContain("onerror");
-    expect(sanitized).not.toContain("javascript:");
+    expect(sanitized.toLowerCase()).not.toContain("javascript:");
+    expect(sanitized.toLowerCase()).not.toContain("data:image/svg+xml");
     expect(sanitized).toContain("<p>Hitung hasil:</p>");
     expect(sanitized).toContain("<table>");
+
+    const nestedMxss = sanitizeRichHtml("<scr<svg>ipt>alert(9)</script>");
+    expect(nestedMxss.toLowerCase()).not.toContain("<script");
+    expect(nestedMxss.toLowerCase()).not.toContain("<svg");
+  });
+
+  it("neutralizes spreadsheet formula injection in CSV and XLSX exports", () => {
+    expect(sanitizeSpreadsheetValue("=1+1")).toBe("'=1+1");
+    expect(sanitizeSpreadsheetValue("+SUM(A1:A2)")).toBe("'+SUM(A1:A2)");
+    expect(sanitizeSpreadsheetValue("-1+2")).toBe("'-1+2");
+    expect(sanitizeSpreadsheetValue("@cmd")).toBe("'@cmd");
+    expect(sanitizeSpreadsheetValue("\t=cmd")).toBe("'\t=cmd");
+    expect(sanitizeCsvCell('=HYPERLINK("https://evil.example","klik")')).toBe(
+      '"\'=HYPERLINK(""https://evil.example"",""klik"")"'
+    );
+  });
+
+  it("keeps 0012 scaling/security RPCs restricted to service_role", () => {
+    const sql0012 = fs.readFileSync(
+      path.join(process.cwd(), "supabase", "migrations", "0012_security_integrity_and_scaling.sql"),
+      "utf8"
+    );
+    expect(sql0012).toContain("REVOKE ALL ON FUNCTION public.claim_exam_token_use");
+    expect(sql0012).toContain("REVOKE ALL ON FUNCTION public.record_security_violation_atomic");
+    expect(sql0012).toContain("REVOKE ALL ON FUNCTION public.get_exam_answered_counts");
+    expect(sql0012).toContain("REVOKE ALL ON FUNCTION public.get_exam_item_analysis");
   });
 
   it("redacts sensitive keys in audit metadata", () => {

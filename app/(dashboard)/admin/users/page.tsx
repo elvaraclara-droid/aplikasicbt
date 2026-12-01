@@ -18,6 +18,14 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Button } from "@/components/ui/button";
 import { Input, Label, SelectNative } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { sanitizeCsvCell } from "@/lib/security/csv";
 import type {
   ClassRef,
   StudentListRow,
@@ -64,13 +72,13 @@ const IMPORT_ROLE_LABELS: Record<"student" | "teacher" | "supervisor", string> =
 };
 
 function sanitizeCsvField(val: string): string {
-  const safe = /^[=+\-@\t\r]/.test(val) ? `'${val}` : val;
-  return `"${safe.replace(/"/g, '""')}"`;
+  return sanitizeCsvCell(val);
 }
 
 export default function SchoolUsersManagementPage() {
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState("");
+  const [debouncedSearch, setDebouncedSearch] = useState("");
   const [students, setStudents] = useState<StudentListRow[]>([]);
   const [teachers, setTeachers] = useState<TeacherListRow[]>([]);
   const [supervisors, setSupervisors] = useState<SupervisorListRow[]>([]);
@@ -96,31 +104,56 @@ export default function SchoolUsersManagementPage() {
   const [deleteDialog, setDeleteDialog] = useState<DeleteDialogState | null>(null);
   const [deleting, setDeleting] = useState(false);
 
+  useEffect(() => {
+    const t = setTimeout(() => setDebouncedSearch(search), 300);
+    return () => clearTimeout(t);
+  }, [search]);
+
+  const loadAcademicRefs = useCallback(async () => {
+    try {
+      const aRes = await fetch("/api/admin/academic");
+      const aData = await aRes.json().catch(() => ({}));
+      if (aRes.ok) {
+        setClasses(aData.classes || []);
+        setSubjects(aData.subjects || []);
+      }
+    } catch {
+      // Handled when loading users
+    }
+  }, []);
+
   const loadUsers = useCallback(async () => {
     try {
-      const qs = search.trim() ? `?q=${encodeURIComponent(search.trim())}` : "";
-      const [uRes, aRes] = await Promise.all([
-        fetch(`/api/admin/users${qs}`),
-        fetch("/api/admin/academic"),
-      ]);
-      const [uData, aData] = await Promise.all([uRes.json(), aRes.json()]);
+      const qs = debouncedSearch.trim()
+        ? `?q=${encodeURIComponent(debouncedSearch.trim())}`
+        : "";
+      const uRes = await fetch(`/api/admin/users${qs}`);
+      const uData = await uRes.json().catch(() => ({}));
+      if (!uRes.ok) {
+        toast.error(uData.error || "Gagal memuat data pengguna");
+        return;
+      }
       const nextStudents: StudentListRow[] = uData.students || [];
       setStudents(nextStudents);
       setTeachers(uData.teachers || []);
       setSupervisors(uData.supervisors || []);
-      setClasses(aData.classes || []);
-      setSubjects(aData.subjects || []);
       const validIds = new Set(
         nextStudents.map((s) => s.profiles?.id).filter((id): id is string => Boolean(id))
       );
       setSelectedStudentIds((prev) => prev.filter((id) => validIds.has(id)));
+    } catch {
+      toast.error("Koneksi gagal saat memuat daftar pengguna.");
     } finally {
       setLoading(false);
     }
-  }, [search]);
+  }, [debouncedSearch]);
 
   useEffect(() => {
-    loadUsers();
+    void loadAcademicRefs();
+  }, [loadAcademicRefs]);
+
+  useEffect(() => {
+    void loadUsers();
   }, [loadUsers]);
 
   async function handleCreateUser(e: React.FormEvent) {
@@ -716,15 +749,18 @@ export default function SchoolUsersManagementPage() {
                         <Button
                           size="sm"
                           variant="outline"
-                          onClick={() => handleResetPassword(s.profiles.id)}
+                          disabled={!s.profiles?.id}
+                          onClick={() => s.profiles?.id && handleResetPassword(s.profiles.id)}
                         >
                           <KeyRound className="h-3.5 w-3.5" /> Reset Password
                         </Button>
                         <Button
                           size="sm"
                           variant="ghost"
+                          disabled={!s.profiles?.id}
                           onClick={() =>
-                            handleToggleActive(s.profiles.id, s.profiles.is_active)
+                            s.profiles?.id &&
+                            handleToggleActive(s.profiles.id, Boolean(s.profiles.is_active))
                           }
                         >
                           {s.profiles?.is_active ? "Nonaktifkan" : "Aktifkan"}
@@ -746,78 +782,77 @@ export default function SchoolUsersManagementPage() {
         </CardContent>
       </Card>
 
-      {deleteDialog && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="delete-student-dialog-title"
-        >
-          <div className="w-full max-w-md rounded-xl border border-slate-200 bg-white p-6 shadow-xl">
-            <div className="flex items-start gap-3">
-              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-rose-100 text-rose-700">
-                <AlertTriangle className="h-5 w-5" />
-              </div>
-              <div className="space-y-1">
-                <h2
-                  id="delete-student-dialog-title"
-                  className="text-base font-bold text-slate-900"
+      <Dialog
+        open={Boolean(deleteDialog)}
+        onOpenChange={(open) => {
+          if (!open && !deleting) setDeleteDialog(null);
+        }}
+      >
+        <DialogContent className="max-w-md">
+          {deleteDialog && (
+            <>
+              <DialogHeader>
+                <DialogTitle className="flex items-center gap-2.5 text-slate-900">
+                  <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-rose-100 text-rose-700">
+                    <AlertTriangle className="h-5 w-5" />
+                  </span>
+                  <span>
+                    {deleteDialog.requiresForce
+                      ? "Konfirmasi Hapus Permanen Beserta Riwayat Ujian"
+                      : "Hapus Akun Siswa?"}
+                  </span>
+                </DialogTitle>
+                <DialogDescription>
+                  Target: <strong className="text-slate-900">{deleteDialog.label}</strong>
+                </DialogDescription>
+              </DialogHeader>
+
+              {deleteDialog.requiresForce ? (
+                <div className="rounded-lg border border-rose-200 bg-rose-50 p-3 text-xs text-rose-900">
+                  <p className="font-semibold">Peringatan Data Ujian:</p>
+                  <p className="mt-1">
+                    {deleteDialog.errorMessage ||
+                      `${deleteDialog.studentsWithHistoryCount} siswa sudah memiliki ${deleteDialog.attemptsCount} riwayat pengerjaan ujian. Menghapus permanen akan ikut menghapus seluruh jawaban dan nilainya.`}
+                  </p>
+                </div>
+              ) : (
+                <p className="text-xs text-slate-500">
+                  Akun login, profil, dan data siswa akan dihapus permanen dan tidak bisa login lagi.
+                </p>
+              )}
+
+              <div className="mt-2 flex justify-end gap-2">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={deleting}
+                  onClick={() => setDeleteDialog(null)}
                 >
-                  {deleteDialog.requiresForce
-                    ? "Konfirmasi Hapus Permanen Beserta Riwayat Ujian"
-                    : "Hapus Akun Siswa?"}
-                </h2>
-                <p className="text-sm text-slate-600">
-                  Target: <span className="font-semibold text-slate-900">{deleteDialog.label}</span>
-                </p>
+                  Batal
+                </Button>
+                <Button
+                  type="button"
+                  variant="destructive"
+                  size="sm"
+                  disabled={deleting}
+                  onClick={() => confirmDeleteStudents(deleteDialog.requiresForce)}
+                >
+                  {deleting ? (
+                    <>
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" /> Menghapus...
+                    </>
+                  ) : deleteDialog.requiresForce ? (
+                    "Ya, Hapus Permanen & Nilai Ujian"
+                  ) : (
+                    "Ya, Hapus Akun Siswa"
+                  )}
+                </Button>
               </div>
-            </div>
-
-            {deleteDialog.requiresForce ? (
-              <div className="mt-4 rounded-lg border border-rose-200 bg-rose-50 p-3 text-xs text-rose-900">
-                <p className="font-semibold">Peringatan Data Ujian:</p>
-                <p className="mt-1">
-                  {deleteDialog.errorMessage ||
-                    `${deleteDialog.studentsWithHistoryCount} siswa sudah memiliki ${deleteDialog.attemptsCount} riwayat pengerjaan ujian. Menghapus permanen akan ikut menghapus seluruh jawaban dan nilainya.`}
-                </p>
-              </div>
-            ) : (
-              <p className="mt-4 text-xs text-slate-500">
-                Akun login, profil, dan data siswa akan dihapus permanen dan tidak bisa login lagi.
-              </p>
-            )}
-
-            <div className="mt-6 flex justify-end gap-2">
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                disabled={deleting}
-                onClick={() => setDeleteDialog(null)}
-              >
-                Batal
-              </Button>
-              <Button
-                type="button"
-                variant="destructive"
-                size="sm"
-                disabled={deleting}
-                onClick={() => confirmDeleteStudents(deleteDialog.requiresForce)}
-              >
-                {deleting ? (
-                  <>
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" /> Menghapus...
-                  </>
-                ) : deleteDialog.requiresForce ? (
-                  "Ya, Hapus Permanen & Nilai Ujian"
-                ) : (
-                  "Ya, Hapus Akun Siswa"
-                )}
-              </Button>
-            </div>
-          </div>
-        </div>
-      )}
+            </>
+          )}
+        </DialogContent>
+      </Dialog>
 
       {/* Teachers & Supervisors */}
       <div className="grid gap-6 lg:grid-cols-2">
@@ -838,7 +873,8 @@ export default function SchoolUsersManagementPage() {
                 <Button
                   size="sm"
                   variant="outline"
-                  onClick={() => handleResetPassword(t.profiles.id)}
+                  disabled={!t.profiles?.id}
+                  onClick={() => t.profiles?.id && handleResetPassword(t.profiles.id)}
                 >
                   Reset Password
                 </Button>

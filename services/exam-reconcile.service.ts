@@ -8,7 +8,7 @@ const DEADLINE_RECONCILE_GRACE_MS = 25_000;
  * Reconciles finalized or expired attempts for an exam:
  * 1. Marks any `SUBMITTED` / `TERMINATED` rows as `connection_status = 'offline'`.
  * 2. Auto-submits non-paused open attempts whose `deadline_at` passed (beyond 25s grace)
- *    or all open attempts if the exam itself is `completed`/`cancelled`.
+ *    or open attempts if the exam itself is `completed`/`cancelled`/`archived`.
  * 3. Grades any `SUBMITTED` or `TERMINATED` attempt that does not yet have an `exam_results` row.
  */
 export async function reconcileExamAttemptsAndResults(examId: string): Promise<void> {
@@ -21,7 +21,9 @@ export async function reconcileExamAttemptsAndResults(examId: string): Promise<v
     admin.from("exams").select("id, status").eq("id", examId).maybeSingle(),
     admin
       .from("exam_attempts")
-      .select("id, school_id, exam_id, session_id, student_id, status, connection_status, deadline_at")
+      .select(
+        "id, school_id, exam_id, session_id, student_id, status, connection_status, deadline_at"
+      )
       .eq("exam_id", examId),
     admin.from("exam_results").select("attempt_id").eq("exam_id", examId),
   ]);
@@ -49,7 +51,7 @@ export async function reconcileExamAttemptsAndResults(examId: string): Promise<v
       .in("id", staleTerminalIds);
   }
 
-  // 2. Finalize expired non-paused attempts (or any open attempts if the exam was closed)
+  // 2. Finalize expired non-paused attempts (or non-terminal attempts if exam was closed)
   const attemptsToAutoSubmit = attempts.filter((a) => {
     if (["SUBMITTED", "TERMINATED"].includes(a.status)) return false;
     if (examClosed) return true;
@@ -61,15 +63,24 @@ export async function reconcileExamAttemptsAndResults(examId: string): Promise<v
   });
 
   for (const att of attemptsToAutoSubmit) {
-    await admin
+    const deadlineMs = att.deadline_at ? new Date(att.deadline_at).getTime() : nowMs;
+    const clampedSubmitIso = new Date(Math.min(deadlineMs, nowMs)).toISOString();
+
+    // Optimistic transition guard prevents concurrent polls/submissions from double-logging
+    const { data: claimed, error: claimErr } = await admin
       .from("exam_attempts")
       .update({
         status: "SUBMITTED",
         connection_status: "offline",
-        submitted_at: att.deadline_at || nowIso,
+        submitted_at: clampedSubmitIso,
         server_timestamp: nowIso,
       })
-      .eq("id", att.id);
+      .eq("id", att.id)
+      .not("status", "in", '("SUBMITTED","TERMINATED")')
+      .select("id")
+      .maybeSingle();
+
+    if (claimErr || !claimed) continue;
 
     await admin
       .from("student_answers")
@@ -88,8 +99,12 @@ export async function reconcileExamAttemptsAndResults(examId: string): Promise<v
         : "Waktu ujian berakhir (diselesaikan otomatis oleh server)",
     });
 
-    await gradeAttemptOnServer(att.id);
-    existingResultAttemptIds.add(att.id);
+    try {
+      await gradeAttemptOnServer(att.id);
+      existingResultAttemptIds.add(att.id);
+    } catch (err) {
+      console.error(`[Reconcile] Failed grading attempt ${att.id}:`, err);
+    }
   }
 
   // 3. Ensure every SUBMITTED or TERMINATED attempt has a graded `exam_results` row
@@ -100,10 +115,14 @@ export async function reconcileExamAttemptsAndResults(examId: string): Promise<v
   );
 
   for (const att of ungradedTerminalAttempts) {
-    await admin
-      .from("student_answers")
-      .update({ status: "locked" })
-      .eq("attempt_id", att.id);
-    await gradeAttemptOnServer(att.id);
+    try {
+      await admin
+        .from("student_answers")
+        .update({ status: "locked" })
+        .eq("attempt_id", att.id);
+      await gradeAttemptOnServer(att.id);
+    } catch (err) {
+      console.error(`[Reconcile] Failed backfilling grade for ${att.id}:`, err);
+    }
   }
 }

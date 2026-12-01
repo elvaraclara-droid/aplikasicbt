@@ -1,24 +1,25 @@
 import { NextResponse, type NextRequest } from "next/server";
 import ExcelJS from "exceljs";
 import { requireRoleApi } from "@/lib/auth/session";
+import { resolveTargetSchoolId } from "@/lib/auth/tenant-scope";
+import { buildCsvDocument, sanitizeSpreadsheetValue } from "@/lib/security/csv";
 import { createSupabaseAdminClient } from "@/lib/supabase/admin";
+import { fetchAllPagedRows } from "@/lib/supabase/paginate";
 
 export async function GET(request: NextRequest) {
   const auth = await requireRoleApi(["school_admin", "super_admin"]);
   if (!auth.ok) return auth.response;
 
-  const schoolId = auth.ctx.profile.school_id;
+  const schoolId = resolveTargetSchoolId(
+    auth.ctx,
+    request.nextUrl.searchParams.get("schoolId")
+  );
   if (!schoolId) {
     return NextResponse.json({ error: "school_id diperlukan" }, { status: 400 });
   }
 
   const format = request.nextUrl.searchParams.get("format") || "csv";
   const admin = createSupabaseAdminClient();
-  const { data: students } = await admin
-    .from("students")
-    .select("nis, nisn, gender, status, classes(name, code), profiles!students_profile_id_fkey(username, full_name, is_active)")
-    .eq("school_id", schoolId)
-    .order("nis");
 
   interface ExportStudentRow {
     nis: string;
@@ -28,14 +29,23 @@ export async function GET(request: NextRequest) {
     profiles?: { username?: string; full_name?: string; is_active?: boolean } | null;
   }
 
-  const rows = ((students || []) as ExportStudentRow[]).map((s) => ({
-    nis: s.nis,
-    nisn: s.nisn || "",
-    username: s.profiles?.username || "",
-    full_name: s.profiles?.full_name || "",
-    class_code: s.classes?.code || "",
-    class_name: s.classes?.name || "",
-    gender: s.gender || "",
+  const students = await fetchAllPagedRows<ExportStudentRow>((from, to) =>
+    admin
+      .from("students")
+      .select("nis, nisn, gender, status, classes(name, code), profiles!students_profile_id_fkey(username, full_name, is_active)")
+      .eq("school_id", schoolId)
+      .order("nis")
+      .range(from, to) as unknown as PromiseLike<{ data: ExportStudentRow[] | null; error: { message: string } | null }>
+  );
+
+  const rows = students.map((s) => ({
+    nis: sanitizeSpreadsheetValue(s.nis),
+    nisn: sanitizeSpreadsheetValue(s.nisn || ""),
+    username: sanitizeSpreadsheetValue(s.profiles?.username || ""),
+    full_name: sanitizeSpreadsheetValue(s.profiles?.full_name || ""),
+    class_code: sanitizeSpreadsheetValue(s.classes?.code || ""),
+    class_name: sanitizeSpreadsheetValue(s.classes?.name || ""),
+    gender: sanitizeSpreadsheetValue(s.gender || ""),
     status: s.profiles?.is_active ? "Aktif" : "Nonaktif",
   }));
 
@@ -63,12 +73,19 @@ export async function GET(request: NextRequest) {
     });
   }
 
-  const header = "nis,nisn,username,full_name,class_code,class_name,gender,status";
-  const csvLines = rows.map(
-    (r) =>
-      `"${r.nis}","${r.nisn}","${r.username}","${r.full_name.replace(/"/g, '""')}","${r.class_code}","${r.class_name}","${r.gender}","${r.status}"`
+  const csvContent = buildCsvDocument(
+    ["nis", "nisn", "username", "full_name", "class_code", "class_name", "gender", "status"],
+    rows.map((r) => [
+      r.nis,
+      r.nisn,
+      r.username,
+      r.full_name,
+      r.class_code,
+      r.class_name,
+      r.gender,
+      r.status,
+    ])
   );
-  const csvContent = [header, ...csvLines].join("\n");
   return new NextResponse(csvContent, {
     headers: {
       "Content-Type": "text/csv; charset=utf-8",

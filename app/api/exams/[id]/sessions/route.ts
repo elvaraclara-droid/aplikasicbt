@@ -1,6 +1,7 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { z } from "zod";
 import { requireRoleApi } from "@/lib/auth/session";
+import { canTeacherAccessExam } from "@/lib/auth/tenant-scope";
 import { createSupabaseAdminClient } from "@/lib/supabase/admin";
 import { recordAuditLog } from "@/lib/security/audit";
 
@@ -50,19 +51,47 @@ export async function POST(
   const admin = createSupabaseAdminClient();
   const { data: exam } = await admin
     .from("exams")
-    .select("id, school_id")
+    .select("id, school_id, subject_id, created_by")
     .eq("id", examId)
     .single();
 
   if (!exam) return NextResponse.json({ error: "Ujian tidak ditemukan" }, { status: 404 });
-  if (auth.ctx.profile.role !== "super_admin" && exam.school_id !== auth.ctx.profile.school_id) {
+  if (!(await canTeacherAccessExam(admin, auth.ctx, exam))) {
     return NextResponse.json({ error: "Forbidden" }, { status: 403 });
   }
 
   const payload = parsed.data;
 
+  // Verify target session belongs to this exam whenever session_id is supplied
+  if ("session_id" in payload && payload.session_id) {
+    const { data: sess } = await admin
+      .from("exam_sessions")
+      .select("id")
+      .eq("id", payload.session_id)
+      .eq("exam_id", examId)
+      .maybeSingle();
+    if (!sess) {
+      return NextResponse.json({ error: "Sesi tidak ditemukan pada ujian ini" }, { status: 404 });
+    }
+  }
+
   if (payload.action === "enroll_students") {
-    const rows = payload.student_ids.map((studentId) => ({
+    const uniqueStudentIds = Array.from(new Set(payload.student_ids));
+    const { data: validStudents } = await admin
+      .from("students")
+      .select("id")
+      .eq("school_id", exam.school_id)
+      .eq("status", "active")
+      .in("id", uniqueStudentIds);
+
+    if (!validStudents || validStudents.length !== uniqueStudentIds.length) {
+      return NextResponse.json(
+        { error: "Sebagian siswa tidak aktif atau bukan milik sekolah ini." },
+        { status: 403 }
+      );
+    }
+
+    const rows = uniqueStudentIds.map((studentId) => ({
       school_id: exam.school_id,
       exam_id: examId,
       session_id: payload.session_id,
@@ -106,13 +135,77 @@ export async function POST(
   }
 
   if (payload.action === "assign_supervisor") {
+    const { data: supProfile } = await admin
+      .from("profiles")
+      .select("id, school_id, role, is_active")
+      .eq("id", payload.supervisor_id)
+      .maybeSingle();
+
+    if (
+      !supProfile ||
+      !supProfile.is_active ||
+      supProfile.school_id !== exam.school_id ||
+      !["supervisor", "school_admin"].includes(supProfile.role)
+    ) {
+      return NextResponse.json(
+        { error: "Akun pengawas tidak aktif atau bukan milik sekolah ini." },
+        { status: 403 }
+      );
+    }
+
+    const sessionId = payload.session_id || null;
+    if (!sessionId) {
+      // Handle nullable session_id safely even before partial index 0012 is applied
+      const { data: existingWide } = await admin
+        .from("exam_supervisors")
+        .select("id")
+        .eq("exam_id", examId)
+        .eq("supervisor_id", payload.supervisor_id)
+        .is("session_id", null)
+        .maybeSingle();
+
+      if (existingWide) {
+        const { data, error } = await admin
+          .from("exam_supervisors")
+          .update({
+            can_extend_time: payload.can_extend_time,
+            can_terminate_attempt: payload.can_terminate_attempt,
+            can_approve_resume: payload.can_approve_resume,
+            status: "assigned",
+          })
+          .eq("id", existingWide.id)
+          .select("*")
+          .single();
+        if (error) return NextResponse.json({ error: error.message }, { status: 400 });
+        return NextResponse.json({ supervisor: data });
+      }
+
+      const { data, error } = await admin
+        .from("exam_supervisors")
+        .insert({
+          school_id: exam.school_id,
+          exam_id: examId,
+          session_id: null,
+          supervisor_id: payload.supervisor_id,
+          can_extend_time: payload.can_extend_time,
+          can_terminate_attempt: payload.can_terminate_attempt,
+          can_approve_resume: payload.can_approve_resume,
+          status: "assigned",
+          created_by: auth.ctx.userId,
+        })
+        .select("*")
+        .single();
+      if (error) return NextResponse.json({ error: error.message }, { status: 400 });
+      return NextResponse.json({ supervisor: data });
+    }
+
     const { data, error } = await admin
       .from("exam_supervisors")
       .upsert(
         {
           school_id: exam.school_id,
           exam_id: examId,
-          session_id: payload.session_id || null,
+          session_id: sessionId,
           supervisor_id: payload.supervisor_id,
           can_extend_time: payload.can_extend_time,
           can_terminate_attempt: payload.can_terminate_attempt,
@@ -141,7 +234,7 @@ export async function POST(
       return NextResponse.json({ error: "Peserta tidak ditemukan" }, { status: 404 });
     }
 
-    await admin
+    const { error: updErr } = await admin
       .from("exam_session_students")
       .update({
         retake_allowed: true,
@@ -149,6 +242,7 @@ export async function POST(
         updated_by: auth.ctx.userId,
       })
       .eq("id", current.id);
+    if (updErr) return NextResponse.json({ error: updErr.message }, { status: 400 });
 
     await recordAuditLog({
       schoolId: exam.school_id,

@@ -261,6 +261,7 @@ export function DashboardShell({
             size="icon"
             onClick={() => setMobileOpen(!mobileOpen)}
             aria-label="Toggle Menu"
+            aria-expanded={mobileOpen}
           >
             {mobileOpen ? <X className="h-5 w-5" /> : <Menu className="h-5 w-5" />}
           </Button>
@@ -279,7 +280,7 @@ export function DashboardShell({
                   </p>
                 </div>
               </div>
-              <Button variant="outline" size="sm" onClick={handleLogout}>
+              <Button variant="outline" size="sm" onClick={handleLogout} disabled={loggingOut}>
                 Keluar
               </Button>
             </div>
@@ -304,6 +305,32 @@ export function DashboardShell({
                 );
               })}
             </nav>
+            <div className="mt-2 flex flex-wrap gap-2 border-t border-slate-100 pt-2">
+              <Button
+                variant="ghost"
+                size="sm"
+                className="flex-1 justify-start"
+                onClick={() => {
+                  setMobileOpen(false);
+                  setPwdDialogOpen(true);
+                }}
+              >
+                <KeyRound className="h-4 w-4" />
+                Ganti Password
+              </Button>
+              <Button
+                variant="ghost"
+                size="sm"
+                className="flex-1 justify-start"
+                onClick={() => {
+                  setMobileOpen(false);
+                  openSessionsModal();
+                }}
+              >
+                <MonitorSmartphone className="h-4 w-4" />
+                Sesi Aktif
+              </Button>
+            </div>
           </div>
         )}
 

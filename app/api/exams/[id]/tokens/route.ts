@@ -1,6 +1,7 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { z } from "zod";
 import { requireRoleApi } from "@/lib/auth/session";
+import { canTeacherAccessExam } from "@/lib/auth/tenant-scope";
 import { createSupabaseAdminClient } from "@/lib/supabase/admin";
 import {
   createManualExamToken,
@@ -17,10 +18,29 @@ export async function GET(
 
   const { id: examId } = await context.params;
   const admin = createSupabaseAdminClient();
+
+  const { data: exam } = await admin
+    .from("exams")
+    .select("id, school_id, subject_id, created_by")
+    .eq("id", examId)
+    .maybeSingle();
+
+  if (!exam) {
+    return NextResponse.json({ error: "Ujian tidak ditemukan" }, { status: 404 });
+  }
+
+  const allowed = await canTeacherAccessExam(admin, auth.ctx, exam);
+  if (!allowed) {
+    return NextResponse.json({ error: "Akses ditolak lintas sekolah atau mapel." }, { status: 403 });
+  }
+
   const { data: tokens, error } = await admin
     .from("exam_tokens")
-    .select("id, exam_id, session_id, token_hint, generation_mode, usage_policy, max_uses, use_count, valid_from, valid_until, status, revoked_at, revoke_reason, created_at, exam_sessions(name, session_number)")
+    .select(
+      "id, exam_id, session_id, token_hint, generation_mode, usage_policy, max_uses, use_count, valid_from, valid_until, status, revoked_at, revoke_reason, created_at, exam_sessions(name, session_number)"
+    )
     .eq("exam_id", examId)
+    .eq("school_id", exam.school_id)
     .order("created_at", { ascending: false });
 
   if (error) return NextResponse.json({ error: error.message }, { status: 500 });

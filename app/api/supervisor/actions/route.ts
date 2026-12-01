@@ -1,7 +1,6 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { z } from "zod";
 import { requireRoleApi } from "@/lib/auth/session";
-import { createSupabaseAdminClient } from "@/lib/supabase/admin";
 import { executeSupervisorAction } from "@/services/supervisor.service";
 
 const supervisorActionSchema = z.object({
@@ -33,49 +32,6 @@ export async function POST(request: NextRequest) {
   }
 
   try {
-    if (
-      parsed.data.actionType === "MANUAL_FACE_APPROVED" ||
-      parsed.data.actionType === "MANUAL_FACE_REJECTED"
-    ) {
-      const admin = createSupabaseAdminClient();
-      const { data: attempt } = await admin
-        .from("exam_attempts")
-        .select("*")
-        .eq("id", parsed.data.attemptId)
-        .single();
-
-      if (!attempt) {
-        return NextResponse.json({ error: "Attempt tidak ditemukan" }, { status: 404 });
-      }
-
-      const approved = parsed.data.actionType === "MANUAL_FACE_APPROVED";
-      const { data: updated } = await admin
-        .from("exam_attempts")
-        .update({
-          face_verification_status: approved ? "manual_approved" : "rejected",
-          status: approved ? "NORMAL" : "PAUSED",
-          updated_by: auth.ctx.userId,
-        })
-        .eq("id", attempt.id)
-        .select("*")
-        .single();
-
-      await admin.from("supervisor_actions").insert({
-        school_id: attempt.school_id,
-        exam_id: attempt.exam_id,
-        session_id: attempt.session_id,
-        attempt_id: attempt.id,
-        student_id: attempt.student_id,
-        supervisor_id: auth.ctx.userId,
-        action_type: parsed.data.actionType,
-        status_before: attempt.status,
-        status_after: approved ? "NORMAL" : "PAUSED",
-        reason: parsed.data.reason,
-      });
-
-      return NextResponse.json({ ok: true, attempt: updated });
-    }
-
     const updated = await executeSupervisorAction({
       attemptId: parsed.data.attemptId,
       actionType: parsed.data.actionType,
@@ -88,6 +44,12 @@ export async function POST(request: NextRequest) {
 
     return NextResponse.json({ ok: true, attempt: updated });
   } catch (err) {
-    return NextResponse.json({ error: (err as Error).message }, { status: 400 });
+    const msg = (err as Error).message || "Gagal memproses tindakan pengawas.";
+    const status = /tidak memiliki akses|tidak ditugaskan|tidak memiliki izin/i.test(msg)
+      ? 403
+      : /tidak ditemukan/i.test(msg)
+        ? 404
+        : 400;
+    return NextResponse.json({ error: msg }, { status });
   }
 }

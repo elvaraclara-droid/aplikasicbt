@@ -1,9 +1,10 @@
 "use client";
 
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { useParams } from "next/navigation";
 import {
   AlertTriangle,
+  Camera,
   CheckCircle2,
   Clock,
   Eye,
@@ -15,6 +16,7 @@ import {
   ShieldAlert,
   StopCircle,
   UserCheck,
+  UserX,
 } from "lucide-react";
 import { toast } from "sonner";
 import { createSupabaseBrowserClient } from "@/lib/supabase/client";
@@ -64,11 +66,13 @@ export default function SupervisorMonitoringRoomPage() {
   const { examId } = useParams<{ examId: string }>();
 
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [exam, setExam] = useState<ExamSummary | null>(null);
   const [summary, setSummary] = useState<Record<string, number>>({});
   const [participants, setParticipants] = useState<SupervisorMonitoringParticipant[]>([]);
   const [statusFilter, setStatusFilter] = useState("ALL");
   const [search, setSearch] = useState("");
+  const [debouncedSearch, setDebouncedSearch] = useState("");
 
   // Student Detail Drawer / Modal
   const [selectedParticipant, setSelectedParticipant] =
@@ -86,45 +90,93 @@ export default function SupervisorMonitoringRoomPage() {
   const [extraMinutes, setExtraMinutes] = useState(10);
   const [actionSubmitting, setActionSubmitting] = useState(false);
 
+  const filterStateRef = useRef({
+    statusFilter: "ALL",
+    search: "",
+    selectedAttemptId: null as string | null,
+  });
+  filterStateRef.current = {
+    statusFilter,
+    search: debouncedSearch,
+    selectedAttemptId: selectedParticipant?.attempt_id ?? null,
+  };
+  const realtimeDebounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    const t = setTimeout(() => setDebouncedSearch(search), 300);
+    return () => clearTimeout(t);
+  }, [search]);
+
   const fetchMonitoring = useCallback(
     async (attemptIdForDetail?: string | null) => {
       try {
+        const currentFilter = filterStateRef.current;
+        const targetDetailAttemptId =
+          attemptIdForDetail !== undefined
+            ? attemptIdForDetail
+            : currentFilter.selectedAttemptId;
+
         const qs = new URLSearchParams();
-        if (statusFilter !== "ALL") qs.set("status", statusFilter);
-        if (search.trim()) qs.set("q", search.trim());
-        if (attemptIdForDetail) qs.set("attemptId", attemptIdForDetail);
+        if (currentFilter.statusFilter !== "ALL") qs.set("status", currentFilter.statusFilter);
+        if (currentFilter.search.trim()) qs.set("q", currentFilter.search.trim());
+        if (targetDetailAttemptId) qs.set("attemptId", targetDetailAttemptId);
 
         const res = await fetch(`/api/supervisor/monitoring/${examId}?${qs.toString()}`);
-        const data = await res.json();
+        const data = await res.json().catch(() => ({}));
         if (!res.ok) {
-          toast.error(data.error || "Gagal memuat data monitoring");
+          const message = data.error || "Gagal memuat data monitoring";
+          setLoadError(message);
+          toast.error(message);
           return;
         }
+        setLoadError(null);
         setExam(data.exam);
         setSummary(data.summary || {});
-        setParticipants(data.participants || []);
-        if (attemptIdForDetail && data.detail) {
+        const nextParticipants: SupervisorMonitoringParticipant[] = data.participants || [];
+        setParticipants(nextParticipants);
+        setSelectedParticipant((prev) => {
+          if (!prev) return null;
+          return (
+            nextParticipants.find((p) => p.student_id === prev.student_id) || prev
+          );
+        });
+        if (targetDetailAttemptId && data.detail) {
           setDetailData(data.detail);
         }
+      } catch {
+        setLoadError("Koneksi gagal saat memuat pemantauan ujian.");
       } finally {
         setLoading(false);
       }
     },
-    [examId, search, statusFilter]
+    [examId]
   );
 
   useEffect(() => {
-    fetchMonitoring(selectedParticipant?.attempt_id);
-  }, [fetchMonitoring, selectedParticipant?.attempt_id]);
+    void fetchMonitoring();
+  }, [fetchMonitoring, statusFilter, debouncedSearch]);
 
-  // Selective Supabase Realtime subscription scoped ONLY to this exam_id
+  // Selective Supabase Realtime subscription scoped ONLY to this exam_id (debounced against storms)
   useEffect(() => {
+    const scheduleRealtimeRefresh = () => {
+      if (realtimeDebounceTimerRef.current) {
+        clearTimeout(realtimeDebounceTimerRef.current);
+      }
+      realtimeDebounceTimerRef.current = setTimeout(() => {
+        realtimeDebounceTimerRef.current = null;
+        void fetchMonitoring();
+      }, 750);
+    };
+
     const interval = setInterval(() => {
-      fetchMonitoring(selectedParticipant?.attempt_id);
+      void fetchMonitoring();
     }, 10_000);
 
     if (!isSupabasePublicConfigured()) {
-      return () => clearInterval(interval);
+      return () => {
+        clearInterval(interval);
+        if (realtimeDebounceTimerRef.current) clearTimeout(realtimeDebounceTimerRef.current);
+      };
     }
 
     const supabase = createSupabaseBrowserClient();
@@ -138,9 +190,7 @@ export default function SupervisorMonitoringRoomPage() {
           table: "exam_attempts",
           filter: `exam_id=eq.${examId}`,
         },
-        () => {
-          fetchMonitoring(selectedParticipant?.attempt_id);
-        }
+        scheduleRealtimeRefresh
       )
       .on(
         "postgres_changes",
@@ -154,16 +204,17 @@ export default function SupervisorMonitoringRoomPage() {
           if (payload.new?.risk_level === "HIGH" || payload.new?.risk_level === "CRITICAL") {
             toast.warning(`Aktivitas keamanan terdeteksi: ${payload.new.event_type}`);
           }
-          fetchMonitoring(selectedParticipant?.attempt_id);
+          scheduleRealtimeRefresh();
         }
       )
       .subscribe();
 
     return () => {
       clearInterval(interval);
+      if (realtimeDebounceTimerRef.current) clearTimeout(realtimeDebounceTimerRef.current);
       supabase.removeChannel(channel);
     };
-  }, [examId, fetchMonitoring, selectedParticipant?.attempt_id]);
+  }, [examId, fetchMonitoring]);
 
   async function openDetail(participant: SupervisorMonitoringParticipant) {
     setSelectedParticipant(participant);
@@ -197,7 +248,7 @@ export default function SupervisorMonitoringRoomPage() {
             actionModal.actionType === "TIME_EXTENDED" ? Number(extraMinutes) : undefined,
         }),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         toast.error(data.error || "Tindakan gagal diproses.");
         return;
@@ -205,6 +256,8 @@ export default function SupervisorMonitoringRoomPage() {
       toast.success("Tindakan pengawas berhasil disimpan ke audit log.");
       setActionModal({ open: false, actionType: null, title: "" });
       await fetchMonitoring(selectedParticipant.attempt_id);
+    } catch {
+      toast.error("Koneksi bermasalah saat menyimpan tindakan.");
     } finally {
       setActionSubmitting(false);
     }
@@ -215,6 +268,18 @@ export default function SupervisorMonitoringRoomPage() {
       <div className="flex items-center justify-center py-20 text-slate-500">
         <Loader2 className="mr-2 h-5 w-5 animate-spin" />
         Memuat ruang pengawasan real-time...
+      </div>
+    );
+  }
+
+  if (loadError && !exam) {
+    return (
+      <div className="mx-auto max-w-lg rounded-xl border border-rose-200 bg-rose-50 p-6 text-center text-sm text-rose-800">
+        <p className="font-semibold">Akses Pemantauan Gagal</p>
+        <p className="mt-1">{loadError}</p>
+        <Button variant="outline" size="sm" className="mt-4" onClick={() => void fetchMonitoring()}>
+          Coba Muat Ulang
+        </Button>
       </div>
     );
   }
@@ -398,71 +463,114 @@ export default function SupervisorMonitoringRoomPage() {
                   </div>
                 </div>
 
-                {/* 6 Mandatory Supervisor Action Buttons */}
+                {/* Supervisor Actions & Face Snapshot Review */}
                 {selectedParticipant.attempt_id ? (
-                  <div className="flex flex-wrap gap-2 rounded-xl border border-slate-200 p-3">
-                    <Button
-                      size="sm"
-                      variant="warning"
-                      onClick={() => promptAction("WARNING_SENT", "Berikan Peringatan ke Siswa")}
-                    >
-                      <AlertTriangle className="h-3.5 w-3.5" />
-                      Berikan Peringatan
-                    </Button>
-                    <Button
-                      size="sm"
-                      variant="secondary"
-                      onClick={() => promptAction("EXAM_PAUSED", "Jeda Ujian Siswa")}
-                    >
-                      <PauseCircle className="h-3.5 w-3.5" />
-                      Jeda Ujian
-                    </Button>
-                    <Button
-                      size="sm"
-                      variant="success"
-                      onClick={() =>
-                        promptAction(
-                          "RESUME_APPROVED",
-                          "Izinkan Melanjutkan Ujian (Attempt Sama)"
-                        )
-                      }
-                    >
-                      <PlayCircle className="h-3.5 w-3.5" />
-                      Izinkan Lanjutkan
-                    </Button>
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      onClick={() => promptAction("TIME_EXTENDED", "Tambah Waktu Ujian Siswa")}
-                    >
-                      <Clock className="h-3.5 w-3.5" />
-                      Tambah Waktu
-                    </Button>
-                    <Button
-                      size="sm"
-                      variant="destructive"
-                      onClick={() => promptAction("EXAM_TERMINATED", "Akhiri Ujian Siswa")}
-                    >
-                      <StopCircle className="h-3.5 w-3.5" />
-                      Akhiri Ujian
-                    </Button>
+                  (() => {
+                    const isTerminal = ["NOT_STARTED", "SUBMITTED", "TERMINATED"].includes(
+                      selectedParticipant.status
+                    );
+                    const isAlreadyPaused = [
+                      "PAUSED",
+                      "LOCKED",
+                      "PENDING_SUPERVISOR_APPROVAL",
+                    ].includes(selectedParticipant.status);
+                    const canResumeAction =
+                      isAlreadyPaused || selectedParticipant.status === "DISCONNECTED";
+                    const hasManualFacePending =
+                      selectedParticipant.face_verification_status === "manual_pending";
 
-                    {selectedParticipant.face_verification_status === "manual_pending" && (
-                      <Button
-                        size="sm"
-                        variant="default"
-                        onClick={() =>
-                          promptAction(
-                            "MANUAL_FACE_APPROVED",
-                            "Setujui Verifikasi Identitas Manual"
-                          )
-                        }
-                      >
-                        <UserCheck className="h-3.5 w-3.5" />
-                        Setujui Foto Manual
-                      </Button>
-                    )}
-                  </div>
+                    return (
+                      <div className="flex flex-wrap gap-2 rounded-xl border border-slate-200 p-3">
+                        <Button
+                          size="sm"
+                          variant="warning"
+                          disabled={isTerminal}
+                          onClick={() =>
+                            promptAction("WARNING_SENT", "Berikan Peringatan ke Siswa")
+                          }
+                        >
+                          <AlertTriangle className="h-3.5 w-3.5" />
+                          Berikan Peringatan
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          disabled={isTerminal || isAlreadyPaused}
+                          onClick={() => promptAction("EXAM_PAUSED", "Jeda Ujian Siswa")}
+                        >
+                          <PauseCircle className="h-3.5 w-3.5" />
+                          Jeda Ujian
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="success"
+                          disabled={isTerminal || !canResumeAction}
+                          onClick={() =>
+                            promptAction(
+                              "RESUME_APPROVED",
+                              "Izinkan Melanjutkan Ujian (Attempt Sama)"
+                            )
+                          }
+                        >
+                          <PlayCircle className="h-3.5 w-3.5" />
+                          Izinkan Lanjutkan
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          disabled={isTerminal}
+                          onClick={() =>
+                            promptAction("TIME_EXTENDED", "Tambah Waktu Ujian Siswa")
+                          }
+                        >
+                          <Clock className="h-3.5 w-3.5" />
+                          Tambah Waktu
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="destructive"
+                          disabled={isTerminal}
+                          onClick={() =>
+                            promptAction("EXAM_TERMINATED", "Akhiri Ujian Siswa")
+                          }
+                        >
+                          <StopCircle className="h-3.5 w-3.5" />
+                          Akhiri Ujian
+                        </Button>
+
+                        {hasManualFacePending && (
+                          <>
+                            <Button
+                              size="sm"
+                              variant="default"
+                              onClick={() =>
+                                promptAction(
+                                  "MANUAL_FACE_APPROVED",
+                                  "Setujui Verifikasi Identitas Manual"
+                                )
+                              }
+                            >
+                              <UserCheck className="h-3.5 w-3.5" />
+                              Setujui Foto Manual
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant="destructive"
+                              onClick={() =>
+                                promptAction(
+                                  "MANUAL_FACE_REJECTED",
+                                  "Tolak Verifikasi Identitas Manual"
+                                )
+                              }
+                            >
+                              <UserX className="h-3.5 w-3.5" />
+                              Tolak Foto Manual
+                            </Button>
+                          </>
+                        )}
+                      </div>
+                    );
+                  })()
                 ) : (
                   <p className="text-xs text-slate-500">
                     Peserta belum memulai attempt ujian.
@@ -474,7 +582,59 @@ export default function SupervisorMonitoringRoomPage() {
                     Memuat riwayat aktivitas keamanan...
                   </div>
                 ) : detailData ? (
-                  <div className="grid gap-4 sm:grid-cols-2">
+                  <div className="space-y-4">
+                    {(detailData.faceRecords || []).length > 0 && (
+                      <div className="space-y-2">
+                        <h4 className="flex items-center gap-1.5 text-xs font-bold text-slate-700 uppercase">
+                          <Camera className="h-3.5 w-3.5 text-blue-700" />
+                          Snapshot Verifikasi Identitas ({detailData.faceRecords.length})
+                        </h4>
+                        <div className="grid gap-3 sm:grid-cols-2">
+                          {detailData.faceRecords.map((rec) => (
+                            <div
+                              key={rec.id}
+                              className="flex items-start gap-3 rounded-lg border border-slate-200 bg-slate-50 p-2.5 text-xs"
+                            >
+                              {rec.snapshot_signed_url ? (
+                                // eslint-disable-next-line @next/next/no-img-element
+                                <img
+                                  src={rec.snapshot_signed_url}
+                                  alt="Snapshot verifikasi wajah peserta"
+                                  className="h-20 w-24 shrink-0 rounded-md border border-slate-200 object-cover"
+                                />
+                              ) : (
+                                <div className="flex h-20 w-24 shrink-0 items-center justify-center rounded-md border border-dashed border-slate-300 bg-white text-[11px] text-slate-400">
+                                  Tidak ada foto
+                                </div>
+                              )}
+                              <div className="min-w-0 space-y-1">
+                                <Badge
+                                  variant={
+                                    rec.status === "verified" || rec.status === "manual_approved"
+                                      ? "success"
+                                      : rec.status === "rejected" || rec.status === "failed"
+                                        ? "danger"
+                                        : "warning"
+                                  }
+                                >
+                                  {rec.status}
+                                </Badge>
+                                {rec.quality_score !== null && (
+                                  <p className="text-slate-600">
+                                    Skor Kualitas: <strong>{rec.quality_score}</strong>
+                                  </p>
+                                )}
+                                {rec.verification_note && (
+                                  <p className="text-slate-600">{rec.verification_note}</p>
+                                )}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="grid gap-4 sm:grid-cols-2">
                     <div className="space-y-2">
                       <h4 className="flex items-center gap-1.5 text-xs font-bold text-slate-700 uppercase">
                         <ShieldAlert className="h-3.5 w-3.5 text-amber-600" />
@@ -528,6 +688,7 @@ export default function SupervisorMonitoringRoomPage() {
                       </div>
                     </div>
                   </div>
+                  </div>
                 ) : null}
               </div>
             </>
@@ -551,8 +712,9 @@ export default function SupervisorMonitoringRoomPage() {
           <form onSubmit={submitAction} className="space-y-4">
             {actionModal.actionType === "TIME_EXTENDED" && (
               <div className="space-y-1.5">
-                <Label>Tambahan Waktu (Menit)</Label>
+                <Label htmlFor="supExtraMinutes">Tambahan Waktu (Menit)</Label>
                 <Input
+                  id="supExtraMinutes"
                   type="number"
                   min={1}
                   max={120}
@@ -564,8 +726,9 @@ export default function SupervisorMonitoringRoomPage() {
             )}
 
             <div className="space-y-1.5">
-              <Label>Alasan Tindakan (Wajib)</Label>
+              <Label htmlFor="supActionReason">Alasan Tindakan (Wajib)</Label>
               <Textarea
+                id="supActionReason"
                 required
                 minLength={3}
                 placeholder="Contoh: Siswa mengalami kendala jaringan saat ujian dan telah diverifikasi di ruangan."

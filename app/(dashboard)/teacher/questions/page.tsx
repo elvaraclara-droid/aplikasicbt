@@ -2,12 +2,20 @@
 
 import React, { useCallback, useEffect, useState } from "react";
 import { toast } from "sonner";
-import { Copy, Download, FileText, Loader2, Plus, Search, Trash2, Upload } from "lucide-react";
+import { Copy, Download, FileText, Loader2, Pencil, Plus, Search, Trash2, Upload } from "lucide-react";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input, Label, SelectNative, Textarea } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import { MathRichContent } from "@/components/exam/math-content";
+import { containsMathDelimiters } from "@/lib/exam/math-scan";
 import type { DifficultyLevel, McmaScoringMode, QuestionType } from "@/types/database";
 import type { QuestionBankView, QuestionView, SubjectRef } from "@/types/views";
 
@@ -20,6 +28,7 @@ export default function TeacherQuestionsPage() {
   const [filterBankId, setFilterBankId] = useState("");
   const [filterType, setFilterType] = useState("");
   const [searchQuery, setSearchQuery] = useState("");
+  const [debouncedSearchQuery, setDebouncedSearchQuery] = useState("");
 
   // New Bank form
   const [newBankTitle, setNewBankTitle] = useState("");
@@ -42,6 +51,7 @@ export default function TeacherQuestionsPage() {
   const [weight, setWeight] = useState(1);
   const [mcmaMode, setMcmaMode] = useState<"exact_match" | "partial_credit">("partial_credit");
   const [explanationHtml, setExplanationHtml] = useState("");
+  const [savingQuestion, setSavingQuestion] = useState(false);
 
   const [options, setOptions] = useState([
     { option_label: "A", content_html: "", is_correct: true },
@@ -56,35 +66,90 @@ export default function TeacherQuestionsPage() {
     { statement_html: "", is_true: false, weight: 1 },
   ]);
 
-  const loadData = useCallback(async () => {
+  // Inline Edit Question Modal state
+  const [editModalOpen, setEditModalOpen] = useState(false);
+  const [editingQuestion, setEditingQuestion] = useState<QuestionView | null>(null);
+  const [editDifficulty, setEditDifficulty] = useState<DifficultyLevel>("medium");
+  const [editTopic, setEditTopic] = useState("");
+  const [editWeight, setEditWeight] = useState(1);
+  const [editMcmaMode, setEditMcmaMode] = useState<McmaScoringMode>("partial_credit");
+  const [editStemHtml, setEditStemHtml] = useState("");
+  const [editExplanationHtml, setEditExplanationHtml] = useState("");
+  const [editOptions, setEditOptions] = useState<
+    Array<{ option_label: string; content_html: string; is_correct: boolean }>
+  >([]);
+  const [editStatements, setEditStatements] = useState<
+    Array<{ statement_html: string; is_true: boolean; weight: number }>
+  >([]);
+  const [updatingQuestion, setUpdatingQuestion] = useState(false);
+
+  useEffect(() => {
+    const t = setTimeout(() => setDebouncedSearchQuery(searchQuery), 300);
+    return () => clearTimeout(t);
+  }, [searchQuery]);
+
+  const loadMetadata = useCallback(async () => {
+    try {
+      const [bRes, aRes] = await Promise.all([
+        fetch("/api/questions/banks"),
+        fetch("/api/admin/academic"),
+      ]);
+      const [bData, aData] = await Promise.all([
+        bRes.json().catch(() => ({})),
+        aRes.json().catch(() => ({})),
+      ]);
+      if (!bRes.ok || !aRes.ok) {
+        toast.error(bData.error || aData.error || "Gagal memuat referensi bank soal");
+        return;
+      }
+      const nextBanks: QuestionBankView[] = bData.banks || [];
+      const nextSubjects: SubjectRef[] = aData.subjects || [];
+      setBanks(nextBanks);
+      setSubjects(nextSubjects);
+      if (nextSubjects.length > 0 && nextSubjects[0].id) {
+        setNewBankSubjectId((prev) => prev || nextSubjects[0].id || "");
+      }
+      if (nextBanks.length > 0) {
+        setBankId((prev) => prev || nextBanks[0].id);
+        setSubjectId((prev) => prev || nextBanks[0].subject_id);
+      }
+    } catch {
+      toast.error("Gagal terhubung ke server untuk metadata soal.");
+    }
+  }, []);
+
+  const loadQuestions = useCallback(async () => {
     try {
       const qs = new URLSearchParams();
       if (filterBankId) qs.set("bankId", filterBankId);
       if (filterType) qs.set("type", filterType);
-      if (searchQuery.trim()) qs.set("q", searchQuery.trim());
+      if (debouncedSearchQuery.trim()) qs.set("q", debouncedSearchQuery.trim());
 
-      const [bRes, qRes, aRes] = await Promise.all([
-        fetch("/api/questions/banks"),
-        fetch(`/api/questions?${qs.toString()}`),
-        fetch("/api/admin/academic"),
-      ]);
-      const [bData, qData, aData] = await Promise.all([bRes.json(), qRes.json(), aRes.json()]);
-      setBanks(bData.banks || []);
-      setQuestions(qData.questions || []);
-      setSubjects(aData.subjects || []);
-      if (!newBankSubjectId && aData.subjects?.length) setNewBankSubjectId(aData.subjects[0].id);
-      if (!bankId && bData.banks?.length) {
-        setBankId(bData.banks[0].id);
-        setSubjectId(bData.banks[0].subject_id);
+      const qRes = await fetch(`/api/questions?${qs.toString()}`);
+      const qData = await qRes.json().catch(() => ({}));
+      if (!qRes.ok) {
+        toast.error(qData.error || "Gagal memuat daftar soal");
+        return;
       }
+      setQuestions(qData.questions || []);
+    } catch {
+      toast.error("Koneksi gagal saat memuat daftar soal.");
     } finally {
       setLoading(false);
     }
-  }, [bankId, filterBankId, filterType, newBankSubjectId, searchQuery]);
+  }, [debouncedSearchQuery, filterBankId, filterType]);
+
+  const loadData = useCallback(async () => {
+    await Promise.all([loadMetadata(), loadQuestions()]);
+  }, [loadMetadata, loadQuestions]);
 
   useEffect(() => {
-    loadData();
-  }, [loadData]);
+    void loadMetadata();
+  }, [loadMetadata]);
+
+  useEffect(() => {
+    void loadQuestions();
+  }, [loadQuestions]);
 
   async function handleCreateBank(e: React.FormEvent) {
     e.preventDefault();
@@ -122,7 +187,7 @@ export default function TeacherQuestionsPage() {
       difficulty,
       topic: topic || null,
       stem_html: stemHtml,
-      has_math: stemHtml.includes("$"),
+      has_math: containsMathDelimiters(stemHtml),
       default_weight: Number(weight),
       mcma_scoring_mode: mcmaMode,
       explanation_html: explanationHtml || null,
@@ -134,21 +199,101 @@ export default function TeacherQuestionsPage() {
       payload.statements = statements.filter((s) => s.statement_html.trim().length > 0);
     }
 
-    const res = await fetch("/api/questions", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
-    const data = await res.json();
-    if (!res.ok) {
-      toast.error(data.error || "Gagal menyimpan soal");
-      return;
+    setSavingQuestion(true);
+    try {
+      const res = await fetch("/api/questions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        toast.error(data.error || "Gagal menyimpan soal");
+        return;
+      }
+      toast.success("Soal berhasil disimpan ke bank soal.");
+      setStemHtml("");
+      setTopic("");
+      setExplanationHtml("");
+      await loadQuestions();
+    } catch {
+      toast.error("Gagal menghubungi server saat menyimpan soal.");
+    } finally {
+      setSavingQuestion(false);
     }
-    toast.success("Soal berhasil disimpan ke bank soal.");
-    setStemHtml("");
-    setTopic("");
-    setExplanationHtml("");
-    loadData();
+  }
+
+  function openEditModal(q: QuestionView) {
+    setEditingQuestion(q);
+    setEditDifficulty(q.difficulty);
+    setEditTopic(q.topic || "");
+    setEditWeight(Number(q.default_weight || 1));
+    setEditMcmaMode(q.mcma_scoring_mode || "partial_credit");
+    setEditStemHtml(q.stem_html);
+    setEditExplanationHtml(q.explanation_html || "");
+    const sortedOpts = [...(q.question_options || [])]
+      .sort((a, b) => (a.sort_order ?? 0) - (b.sort_order ?? 0))
+      .map((o) => ({
+        option_label: o.option_label,
+        content_html: o.content_html,
+        is_correct: o.is_correct,
+      }));
+    setEditOptions(sortedOpts);
+    const sortedStmts = [...(q.question_statements || [])]
+      .sort((a, b) => (a.sort_order ?? 0) - (b.sort_order ?? 0))
+      .map((s) => ({
+        statement_html: s.statement_html,
+        is_true: s.is_true,
+        weight: Number(s.weight || 1),
+      }));
+    setEditStatements(sortedStmts);
+    setEditModalOpen(true);
+  }
+
+  async function handleSaveQuestionEdit(e: React.FormEvent) {
+    e.preventDefault();
+    if (!editingQuestion) return;
+
+    const payload: Record<string, unknown> = {
+      difficulty: editDifficulty,
+      topic: editTopic.trim() || null,
+      default_weight: Number(editWeight),
+      mcma_scoring_mode: editMcmaMode,
+      stem_html: editStemHtml,
+      has_math: containsMathDelimiters(editStemHtml),
+      explanation_html: editExplanationHtml.trim() || null,
+    };
+
+    if (
+      editingQuestion.question_type === "single_choice" ||
+      editingQuestion.question_type === "mcma"
+    ) {
+      payload.options = editOptions.filter((o) => o.content_html.trim().length > 0);
+    } else if (editingQuestion.question_type === "true_false") {
+      payload.statements = editStatements.filter((s) => s.statement_html.trim().length > 0);
+    }
+
+    setUpdatingQuestion(true);
+    try {
+      const res = await fetch(`/api/questions/${editingQuestion.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        toast.error(data.error || "Gagal memperbarui soal");
+        return;
+      }
+      toast.success("Soal dan opsi jawaban berhasil diperbarui.");
+      setEditModalOpen(false);
+      setEditingQuestion(null);
+      await loadQuestions();
+    } catch {
+      toast.error("Koneksi bermasalah saat memperbarui soal.");
+    } finally {
+      setUpdatingQuestion(false);
+    }
   }
 
   async function handleDuplicate(id: string) {
@@ -600,8 +745,9 @@ export default function TeacherQuestionsPage() {
               </div>
             )}
 
-            <Button type="submit">
-              <Plus className="h-4 w-4" /> Simpan Soal ke Bank Soal
+            <Button type="submit" disabled={savingQuestion}>
+              <Plus className="h-4 w-4" />{" "}
+              {savingQuestion ? "Menyimpan..." : "Simpan Soal ke Bank Soal"}
             </Button>
           </form>
         </CardContent>
@@ -674,6 +820,9 @@ export default function TeacherQuestionsPage() {
                       }}
                     />
                   </label>
+                  <Button size="sm" variant="outline" onClick={() => openEditModal(q)}>
+                    <Pencil className="h-3.5 w-3.5" /> Edit
+                  </Button>
                   <Button size="sm" variant="outline" onClick={() => handleDuplicate(q.id)}>
                     <Copy className="h-3.5 w-3.5" /> Duplikat
                   </Button>
@@ -692,6 +841,232 @@ export default function TeacherQuestionsPage() {
           ))}
         </CardContent>
       </Card>
+
+      {/* Inline Question & Options Edit Dialog */}
+      <Dialog
+        open={editModalOpen}
+        onOpenChange={(open) => {
+          if (!open && !updatingQuestion) {
+            setEditModalOpen(false);
+            setEditingQuestion(null);
+          }
+        }}
+      >
+        <DialogContent className="max-h-[90vh] max-w-3xl overflow-y-auto">
+          {editingQuestion && (
+            <>
+              <DialogHeader>
+                <DialogTitle>Edit Soal &amp; Kunci Jawaban</DialogTitle>
+                <DialogDescription>
+                  Tipe soal: {editingQuestion.question_type} •{" "}
+                  {editingQuestion.subjects?.name || "-"}
+                </DialogDescription>
+              </DialogHeader>
+              <form onSubmit={handleSaveQuestionEdit} className="space-y-4">
+                <div className="grid gap-3 sm:grid-cols-3">
+                  <div className="space-y-1">
+                    <Label htmlFor="editQDiff">Tingkat Kesulitan</Label>
+                    <SelectNative
+                      id="editQDiff"
+                      value={editDifficulty}
+                      onChange={(e) => setEditDifficulty(e.target.value as DifficultyLevel)}
+                    >
+                      <option value="easy">Mudah</option>
+                      <option value="medium">Sedang</option>
+                      <option value="hard">Sulit</option>
+                    </SelectNative>
+                  </div>
+                  <div className="space-y-1">
+                    <Label htmlFor="editQWeight">Bobot Nilai</Label>
+                    <Input
+                      id="editQWeight"
+                      type="number"
+                      min={0.5}
+                      max={100}
+                      step={0.5}
+                      value={editWeight}
+                      onChange={(e) => setEditWeight(Number(e.target.value))}
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <Label htmlFor="editQTopic">Topik / KD (Opsional)</Label>
+                    <Input
+                      id="editQTopic"
+                      value={editTopic}
+                      onChange={(e) => setEditTopic(e.target.value)}
+                    />
+                  </div>
+                </div>
+
+                {editingQuestion.question_type === "mcma" && (
+                  <div className="space-y-1">
+                    <Label htmlFor="editQMcma">Mode Penilaian MCMA</Label>
+                    <SelectNative
+                      id="editQMcma"
+                      value={editMcmaMode}
+                      onChange={(e) => setEditMcmaMode(e.target.value as McmaScoringMode)}
+                    >
+                      <option value="partial_credit">Partial Credit (proporsional)</option>
+                      <option value="exact_match">Exact Match (semua harus tepat)</option>
+                    </SelectNative>
+                  </div>
+                )}
+
+                <div className="space-y-1">
+                  <Label htmlFor="editQStem">Teks Soal (mendukung HTML &amp; rumus $...$)</Label>
+                  <Textarea
+                    id="editQStem"
+                    rows={4}
+                    required
+                    value={editStemHtml}
+                    onChange={(e) => setEditStemHtml(e.target.value)}
+                  />
+                </div>
+
+                {(editingQuestion.question_type === "single_choice" ||
+                  editingQuestion.question_type === "mcma") && (
+                  <div className="space-y-2 rounded-xl bg-slate-50 p-3.5">
+                    <Label>Opsi &amp; Kunci Jawaban</Label>
+                    {editOptions.map((opt, idx) => (
+                      <div key={opt.option_label} className="flex items-center gap-2">
+                        <input
+                          type={
+                            editingQuestion.question_type === "single_choice"
+                              ? "radio"
+                              : "checkbox"
+                          }
+                          name="edit_correct_option"
+                          aria-label={`Opsi ${opt.option_label} benar`}
+                          checked={opt.is_correct}
+                          onChange={(e) => {
+                            const checked = e.target.checked;
+                            setEditOptions((prev) =>
+                              prev.map((item, i) => {
+                                if (editingQuestion.question_type === "single_choice") {
+                                  return { ...item, is_correct: i === idx };
+                                }
+                                return i === idx ? { ...item, is_correct: checked } : item;
+                              })
+                            );
+                          }}
+                        />
+                        <span className="w-6 text-xs font-bold">{opt.option_label}.</span>
+                        <Input
+                          value={opt.content_html}
+                          placeholder={`Isi opsi ${opt.option_label}`}
+                          onChange={(e) =>
+                            setEditOptions((prev) =>
+                              prev.map((item, i) =>
+                                i === idx ? { ...item, content_html: e.target.value } : item
+                              )
+                            )
+                          }
+                        />
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {editingQuestion.question_type === "true_false" && (
+                  <div className="space-y-2 rounded-xl bg-slate-50 p-3.5">
+                    <div className="flex items-center justify-between">
+                      <Label>Pernyataan Benar / Salah</Label>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        onClick={() =>
+                          setEditStatements((prev) => [
+                            ...prev,
+                            { statement_html: "", is_true: true, weight: 1 },
+                          ])
+                        }
+                      >
+                        + Pernyataan
+                      </Button>
+                    </div>
+                    {editStatements.map((stmt, idx) => (
+                      <div key={idx} className="flex flex-wrap items-center gap-2">
+                        <Input
+                          className="flex-1"
+                          value={stmt.statement_html}
+                          placeholder={`Pernyataan ${idx + 1}`}
+                          onChange={(e) =>
+                            setEditStatements((prev) =>
+                              prev.map((item, i) =>
+                                i === idx
+                                  ? { ...item, statement_html: e.target.value }
+                                  : item
+                              )
+                            )
+                          }
+                        />
+                        <SelectNative
+                          className="w-28"
+                          value={stmt.is_true ? "true" : "false"}
+                          onChange={(e) =>
+                            setEditStatements((prev) =>
+                              prev.map((item, i) =>
+                                i === idx
+                                  ? { ...item, is_true: e.target.value === "true" }
+                                  : item
+                              )
+                            )
+                          }
+                        >
+                          <option value="true">Benar</option>
+                          <option value="false">Salah</option>
+                        </SelectNative>
+                        <Input
+                          type="number"
+                          className="w-20"
+                          min={0.5}
+                          step={0.5}
+                          value={stmt.weight}
+                          onChange={(e) =>
+                            setEditStatements((prev) =>
+                              prev.map((item, i) =>
+                                i === idx ? { ...item, weight: Number(e.target.value) } : item
+                              )
+                            )
+                          }
+                        />
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                <div className="space-y-1">
+                  <Label htmlFor="editQExpl">Pembahasan (Opsional)</Label>
+                  <Textarea
+                    id="editQExpl"
+                    rows={2}
+                    value={editExplanationHtml}
+                    onChange={(e) => setEditExplanationHtml(e.target.value)}
+                  />
+                </div>
+
+                <div className="flex justify-end gap-2 pt-2">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    disabled={updatingQuestion}
+                    onClick={() => {
+                      setEditModalOpen(false);
+                      setEditingQuestion(null);
+                    }}
+                  >
+                    Batal
+                  </Button>
+                  <Button type="submit" disabled={updatingQuestion}>
+                    {updatingQuestion ? "Menyimpan..." : "Simpan Perubahan"}
+                  </Button>
+                </div>
+              </form>
+            </>
+          )}
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

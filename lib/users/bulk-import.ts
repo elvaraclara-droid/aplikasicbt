@@ -236,7 +236,7 @@ export async function importSchoolAccountsFromFile(params: {
     const { data: existingProfile } = await params.admin
       .from("profiles")
       .select("id")
-      .ilike("username", username)
+      .eq("username", username)
       .maybeSingle();
 
     if (existingProfile) {

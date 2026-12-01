@@ -56,6 +56,8 @@ export default function TeacherExamsPage() {
   const [quickPickCount, setQuickPickCount] = useState("30");
   const [studentQuestionCount, setStudentQuestionCount] = useState("");
 
+  const [creatingExam, setCreatingExam] = useState(false);
+
   // Assignment panel
   const [assignExamId, setAssignExamId] = useState("");
   const [assignSessionId, setAssignSessionId] = useState("");
@@ -73,32 +75,47 @@ export default function TeacherExamsPage() {
         fetch("/api/admin/users?role=supervisor"),
       ]);
       const [eData, aData, qData, bData, uData] = await Promise.all([
-        eRes.json(),
-        aRes.json(),
-        qRes.json(),
-        bRes.json(),
-        uRes.json(),
+        eRes.json().catch(() => ({})),
+        aRes.json().catch(() => ({})),
+        qRes.json().catch(() => ({})),
+        bRes.json().catch(() => ({})),
+        uRes.json().catch(() => ({})),
       ]);
-      setExams(eData.exams || []);
-      setSubjects(aData.subjects || []);
-      setClasses(aData.classes || []);
+      const nextExams: ExamSummary[] = eData.exams || [];
+      const nextSubjects: SubjectRef[] = aData.subjects || [];
+      const nextClasses: ClassRef[] = aData.classes || [];
+      const nextSupervisors: SupervisorListRow[] = uData.supervisors || [];
+
+      setExams(nextExams);
+      setSubjects(nextSubjects);
+      setClasses(nextClasses);
       setQuestions(qData.questions || []);
       setBanks(bData.banks || []);
-      setSupervisors(uData.supervisors || []);
-      if (!subjectId && aData.subjects?.length) setSubjectId(aData.subjects[0].id);
-      if (!assignExamId && eData.exams?.length) {
-        setAssignExamId(eData.exams[0].id);
-        setAssignSessionsList(eData.exams[0].exam_sessions || []);
-        setAssignSessionId(eData.exams[0].exam_sessions?.[0]?.id || "");
+      setSupervisors(nextSupervisors);
+
+      if (nextSubjects.length > 0 && nextSubjects[0].id) {
+        setSubjectId((prev) => prev || nextSubjects[0].id || "");
       }
-      if (!assignClassId && aData.classes?.length) setAssignClassId(aData.classes[0].id);
-      if (!assignSupervisorId && uData.supervisors?.length) {
-        setAssignSupervisorId(uData.supervisors[0].id);
+      if (nextExams.length > 0) {
+        setAssignExamId((prev) => {
+          if (prev) return prev;
+          setAssignSessionsList(nextExams[0].exam_sessions || []);
+          setAssignSessionId(nextExams[0].exam_sessions?.[0]?.id || "");
+          return nextExams[0].id;
+        });
       }
+      if (nextClasses.length > 0 && nextClasses[0].id) {
+        setAssignClassId((prev) => prev || nextClasses[0].id || "");
+      }
+      if (nextSupervisors.length > 0) {
+        setAssignSupervisorId((prev) => prev || nextSupervisors[0].id);
+      }
+    } catch {
+      toast.error("Gagal memuat data ujian dan referensi bank soal.");
     } finally {
       setLoading(false);
     }
-  }, [assignClassId, assignExamId, assignSupervisorId, subjectId]);
+  }, []);
 
   useEffect(() => {
     loadAll();
@@ -136,35 +153,42 @@ export default function TeacherExamsPage() {
       ends_at: endIso,
     }));
 
-    const res = await fetch("/api/exams", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        title,
-        subject_id: subjectId,
-        class_id: classId || null,
-        exam_date: examDate,
-        starts_at: startIso,
-        ends_at: endIso,
-        duration_minutes: Number(durationMinutes),
-        is_makeup: isMakeup,
-        parent_exam_id: isMakeup && parentExamId ? parentExamId : null,
-        face_verification_enabled: faceVerificationEnabled,
-        question_ids: selectedQuestionIds,
-        question_count: parsedQuestionCount,
-        sessions,
-      }),
-    });
-    const data = await res.json();
-    if (!res.ok) {
-      toast.error(data.error || "Gagal membuat ujian");
-      return;
+    setCreatingExam(true);
+    try {
+      const res = await fetch("/api/exams", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          title,
+          subject_id: subjectId,
+          class_id: classId || null,
+          exam_date: examDate,
+          starts_at: startIso,
+          ends_at: endIso,
+          duration_minutes: Number(durationMinutes),
+          is_makeup: isMakeup,
+          parent_exam_id: isMakeup && parentExamId ? parentExamId : null,
+          face_verification_enabled: faceVerificationEnabled,
+          question_ids: selectedQuestionIds,
+          question_count: parsedQuestionCount,
+          sessions,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        toast.error(data.error || "Gagal membuat ujian");
+        return;
+      }
+      toast.success("Ujian berhasil dibuat dan dijadwalkan.");
+      setTitle("");
+      setSelectedQuestionIds([]);
+      setStudentQuestionCount("");
+      await loadAll();
+    } catch {
+      toast.error("Koneksi bermasalah saat menyimpan jadwal ujian.");
+    } finally {
+      setCreatingExam(false);
     }
-    toast.success("Ujian berhasil dibuat dan dijadwalkan.");
-    setTitle("");
-    setSelectedQuestionIds([]);
-    setStudentQuestionCount("");
-    loadAll();
   }
 
   const filteredQuestions = questions.filter((q) => {
@@ -548,8 +572,9 @@ export default function TeacherExamsPage() {
               </div>
             </div>
 
-            <Button type="submit">
-              <Plus className="h-4 w-4" /> Simpan & Jadwalkan Ujian
+            <Button type="submit" disabled={creatingExam}>
+              <Plus className="h-4 w-4" />{" "}
+              {creatingExam ? "Menyimpan..." : "Simpan & Jadwalkan Ujian"}
             </Button>
           </form>
         </CardContent>

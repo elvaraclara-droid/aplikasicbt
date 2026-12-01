@@ -6,10 +6,10 @@ import { createSupabaseAdminClient } from "@/lib/supabase/admin";
 import { evaluateOptionalFaceCheck } from "@/lib/face-verification/provider";
 
 const faceSchema = z.object({
-  imageBase64: z.string().min(100),
-  width: z.number().int().min(1).max(4096),
-  height: z.number().int().min(1).max(4096),
-  brightnessScore: z.number().min(0).max(255),
+  imageBase64: z.string().min(20).optional().default(""),
+  width: z.number().int().min(1).max(4096).default(640),
+  height: z.number().int().min(1).max(4096).default(480),
+  brightnessScore: z.number().min(0).max(255).default(120),
   consentAccepted: z.boolean(),
   proceedWithSupervisorFallback: z.boolean().optional(),
 });
@@ -35,12 +35,25 @@ export async function POST(
 
   const { data: attempt } = await admin
     .from("exam_attempts")
-    .select("id, exam_id, session_id, school_id, student_id")
+    .select("id, exam_id, session_id, school_id, student_id, status, face_verification_status")
     .eq("id", attemptId)
     .eq("student_id", student.id)
     .single();
   if (!attempt) {
     return NextResponse.json({ error: "Attempt tidak ditemukan" }, { status: 404 });
+  }
+
+  if (
+    ["SUBMITTED", "TERMINATED", "PAUSED", "LOCKED", "PENDING_SUPERVISOR_APPROVAL"].includes(
+      attempt.status
+    )
+  ) {
+    return NextResponse.json(
+      {
+        error: `Verifikasi wajah tidak dapat dijalankan saat status attempt "${attempt.status}".`,
+      },
+      { status: 409 }
+    );
   }
 
   const { data: exam } = await admin
@@ -49,7 +62,6 @@ export async function POST(
     .eq("id", attempt.exam_id)
     .single();
 
-  // If face verification is OFF, do nothing and allow normal entry
   if (!exam?.face_verification_enabled) {
     return NextResponse.json({
       status: "not_required",
@@ -64,17 +76,54 @@ export async function POST(
     return NextResponse.json({ error: "Data foto verifikasi tidak valid" }, { status: 400 });
   }
 
-  const evaluation = await evaluateOptionalFaceCheck({
-    imageBase64: parsed.data.imageBase64,
-    width: parsed.data.width,
-    height: parsed.data.height,
-    brightnessScore: parsed.data.brightnessScore,
-    consentAccepted: parsed.data.consentAccepted,
-  });
+  if (!parsed.data.consentAccepted) {
+    return NextResponse.json(
+      {
+        status: "failed",
+        canEnterExam: false,
+        note: "Setujui pemberitahuan privasi verifikasi terlebih dahulu.",
+      },
+      { status: 400 }
+    );
+  }
 
-  // Upload snapshot ONLY to private student-uploads bucket with retention expiry
+  const requestedManualFallback = Boolean(parsed.data.proceedWithSupervisorFallback);
+  const hasCapturedImage = parsed.data.imageBase64.length >= 100;
+
+  let evaluation: Awaited<ReturnType<typeof evaluateOptionalFaceCheck>>;
+  if (!hasCapturedImage && requestedManualFallback) {
+    evaluation = {
+      status: "manual_pending",
+      provider: "supervisor_manual_fallback",
+      qualityScore: 0,
+      qualityChecks: {
+        resolutionOk: false,
+        brightnessOk: false,
+        payloadSizeOk: false,
+        consentAccepted: true,
+        externalMatchUsed: false,
+      },
+      note: "Permintaan verifikasi manual pengawas tercatat (perangkat tanpa kamera / kendala akses kamera).",
+    };
+  } else {
+    evaluation = await evaluateOptionalFaceCheck({
+      imageBase64: parsed.data.imageBase64,
+      width: parsed.data.width,
+      height: parsed.data.height,
+      brightnessScore: parsed.data.brightnessScore,
+      consentAccepted: parsed.data.consentAccepted,
+    });
+    if (evaluation.status === "failed" && requestedManualFallback) {
+      evaluation = {
+        ...evaluation,
+        status: "manual_pending",
+        note: "Kualitas foto belum optimal; diteruskan untuk konfirmasi visual Pengawas.",
+      };
+    }
+  }
+
   let snapshotPath: string | null = null;
-  if (parsed.data.consentAccepted && evaluation.qualityChecks.payloadSizeOk) {
+  if (hasCapturedImage && evaluation.qualityChecks.payloadSizeOk) {
     const cleanB64 = parsed.data.imageBase64.replace(/^data:image\/\w+;base64,/, "");
     const buf = Buffer.from(cleanB64, "base64");
     snapshotPath = `${attempt.school_id}/${attempt.student_id}/${attempt.id}-${crypto.randomUUID()}.jpg`;
@@ -106,31 +155,35 @@ export async function POST(
     quality_checks: evaluation.qualityChecks,
     snapshot_storage_path: snapshotPath,
     consent_accepted: parsed.data.consentAccepted,
-    consent_accepted_at: parsed.data.consentAccepted ? new Date().toISOString() : null,
+    consent_accepted_at: new Date().toISOString(),
     retention_expires_at: retentionExpiresAt,
     verification_note: evaluation.note,
   });
+
+  const canEnter =
+    evaluation.status === "verified" || evaluation.status === "manual_pending";
+
+  const nextAttemptStatus = canEnter
+    ? attempt.status === "LOGGED_IN" || attempt.status === "NOT_STARTED"
+      ? "NORMAL"
+      : attempt.status
+    : attempt.status;
 
   await admin
     .from("exam_attempts")
     .update({
       face_verification_status: evaluation.status,
-      status:
-        evaluation.status === "verified" || evaluation.status === "manual_pending"
-          ? "NORMAL"
-          : "LOGGED_IN",
+      status: nextAttemptStatus,
+      server_timestamp: new Date().toISOString(),
     })
-    .eq("id", attempt.id);
+    .eq("id", attempt.id)
+    .not("status", "in", '("SUBMITTED","TERMINATED","PAUSED","LOCKED","PENDING_SUPERVISOR_APPROVAL")');
 
-  // NOTE: Neither failure nor manual_pending marks cheating!
   return NextResponse.json({
     status: evaluation.status,
     qualityScore: evaluation.qualityScore,
     qualityChecks: evaluation.qualityChecks,
     note: evaluation.note,
-    canEnterExam:
-      evaluation.status === "verified" ||
-      evaluation.status === "manual_pending" ||
-      Boolean(parsed.data.proceedWithSupervisorFallback),
+    canEnterExam: canEnter,
   });
 }

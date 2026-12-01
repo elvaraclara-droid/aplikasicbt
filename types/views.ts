@@ -3,6 +3,7 @@ import type {
   DifficultyLevel,
   ExamStatus,
   FaceVerificationStatus,
+  McmaScoringMode,
   QuestionType,
   RiskLevel,
 } from "@/types/database";
@@ -55,6 +56,8 @@ export interface ExamSummary {
   ends_at: string;
   duration_minutes: number;
   total_questions: number;
+  max_attempts?: number;
+  retake_policy?: string;
   status: ExamStatus | string;
   face_verification_enabled: boolean;
   is_makeup?: boolean;
@@ -68,6 +71,7 @@ export interface StudentEnrollmentView {
   exam_id: string;
   session_id: string;
   retake_allowed?: boolean;
+  extra_attempts_granted?: number;
   exams?: ExamSummary | null;
   exam_sessions?: ExamSessionSummary | null;
 }
@@ -129,18 +133,39 @@ export interface QuestionBankView {
   subjects?: SubjectRef | null;
 }
 
+export interface QuestionOptionView {
+  id?: string;
+  option_label: string;
+  content_html: string;
+  is_correct: boolean;
+  sort_order?: number;
+}
+
+export interface QuestionStatementView {
+  id?: string;
+  statement_html: string;
+  is_true: boolean;
+  weight: number;
+  sort_order?: number;
+}
+
 export interface QuestionView {
   id: string;
   subject_id?: string;
   bank_id?: string;
   question_type: QuestionType;
   difficulty: DifficultyLevel;
+  topic?: string | null;
   stem_html: string;
   stem_plain: string | null;
   default_weight: number;
+  mcma_scoring_mode?: McmaScoringMode;
+  explanation_html?: string | null;
   subjects?: SubjectRef | null;
   question_banks?: { title?: string } | null;
   question_media?: Array<{ id: string; file_name: string }>;
+  question_options?: QuestionOptionView[];
+  question_statements?: QuestionStatementView[];
 }
 
 export interface StudentListRow {
@@ -195,5 +220,9 @@ export interface MonitoringDetailView {
     id: string;
     status: FaceVerificationStatus;
     quality_score: number | null;
+    snapshot_signed_url?: string | null;
+    verification_note?: string | null;
+    consent_accepted?: boolean;
+    created_at?: string;
   }>;
 }

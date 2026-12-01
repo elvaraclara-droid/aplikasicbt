@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { requireRoleApi } from "@/lib/auth/session";
 import { createSupabaseAdminClient } from "@/lib/supabase/admin";
+import { fetchAllPagedRows } from "@/lib/supabase/paginate";
 
 export async function GET() {
   const auth = await requireRoleApi(["school_admin", "super_admin"]);
@@ -12,11 +13,13 @@ export async function GET() {
   }
 
   const admin = createSupabaseAdminClient();
-  const sEq = (table: string) => {
-    const q = admin.from(table);
-    return q;
-  };
-  void sEq;
+
+  interface OverviewResultRow {
+    percentage: number | string | null;
+    is_passed: boolean;
+    exam_id: string;
+    student_id: string;
+  }
 
   const [
     { count: totalStudents },
@@ -27,7 +30,7 @@ export async function GET() {
     { count: activeParticipants },
     { count: submittedParticipants },
     { count: securityAlerts },
-    { data: recentResults },
+    recentResults,
     { data: exams },
   ] = await Promise.all([
     schoolId
@@ -75,18 +78,21 @@ export async function GET() {
           .from("exam_security_events")
           .select("id", { head: true, count: "exact" })
           .in("risk_level", ["HIGH", "CRITICAL"]),
-    schoolId
-      ? admin
+    fetchAllPagedRows<OverviewResultRow>(
+      (from, to) => {
+        let q = admin
           .from("exam_results")
-          .select("percentage, is_passed, exam_id")
-          .eq("school_id", schoolId)
-          .order("created_at", { ascending: false })
-          .limit(200)
-      : admin
-          .from("exam_results")
-          .select("percentage, is_passed, exam_id")
-          .order("created_at", { ascending: false })
-          .limit(200),
+          .select("percentage, is_passed, exam_id, student_id")
+          .order("created_at", { ascending: false });
+        if (schoolId) q = q.eq("school_id", schoolId);
+        return q.range(from, to) as unknown as PromiseLike<{
+          data: OverviewResultRow[] | null;
+          error: { message: string } | null;
+        }>;
+      },
+      1000,
+      5
+    ),
     schoolId
       ? admin
           .from("exams")
@@ -101,11 +107,15 @@ export async function GET() {
           .limit(10),
   ]);
 
-  const resultRows = (recentResults || []) as Array<{
-    percentage: number | string | null;
-    is_passed: boolean;
-    exam_id: string;
-  }>;
+  const bestPerExamStudent = new Map<string, OverviewResultRow>();
+  for (const row of recentResults) {
+    const key = `${row.exam_id}:${row.student_id}`;
+    const existing = bestPerExamStudent.get(key);
+    if (!existing || Number(row.percentage || 0) > Number(existing.percentage || 0)) {
+      bestPerExamStudent.set(key, row);
+    }
+  }
+  const resultRows = Array.from(bestPerExamStudent.values());
   const averageScore =
     resultRows.length > 0
       ? Math.round(

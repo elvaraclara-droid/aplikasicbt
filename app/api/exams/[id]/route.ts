@@ -1,6 +1,11 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { z } from "zod";
 import { requireRoleApi } from "@/lib/auth/session";
+import {
+  canTeacherAccessExam,
+  isSameSchoolOrSuperAdmin,
+  verifySupervisorAssignedToExam,
+} from "@/lib/auth/tenant-scope";
 import { createSupabaseAdminClient } from "@/lib/supabase/admin";
 import { recordAuditLog } from "@/lib/security/audit";
 import { evaluateExamDeletion } from "@/lib/exams/deletion-guard";
@@ -25,8 +30,23 @@ export async function GET(
     return NextResponse.json({ error: "Ujian tidak ditemukan" }, { status: 404 });
   }
 
-  if (auth.ctx.profile.role !== "super_admin" && exam.school_id !== auth.ctx.profile.school_id) {
+  if (!isSameSchoolOrSuperAdmin(auth.ctx, exam.school_id)) {
     return NextResponse.json({ error: "Akses ditolak lintas sekolah" }, { status: 403 });
+  }
+
+  if (auth.ctx.profile.role === "supervisor") {
+    const perms = await verifySupervisorAssignedToExam(admin, auth.ctx.userId, id);
+    if (!perms.assigned) {
+      return NextResponse.json(
+        { error: "Anda tidak ditugaskan sebagai pengawas ujian ini." },
+        { status: 403 }
+      );
+    }
+  } else if (!(await canTeacherAccessExam(admin, auth.ctx, exam))) {
+    return NextResponse.json(
+      { error: "Anda tidak memiliki akses pada mata pelajaran ujian ini." },
+      { status: 403 }
+    );
   }
 
   const [{ data: sessions }, { data: enrollments }, { data: supervisors }, { data: tokens }] =
@@ -34,15 +54,21 @@ export async function GET(
       admin.from("exam_sessions").select("*").eq("exam_id", id).order("session_number"),
       admin
         .from("exam_session_students")
-        .select("id, session_id, student_id, seat_number, retake_allowed, extra_attempts_granted, status, students(nis, nisn, classes(name), profiles!students_profile_id_fkey(full_name, username))")
+        .select(
+          "id, session_id, student_id, seat_number, retake_allowed, extra_attempts_granted, status, students(nis, nisn, classes(name), profiles!students_profile_id_fkey(full_name, username))"
+        )
         .eq("exam_id", id),
       admin
         .from("exam_supervisors")
-        .select("id, session_id, supervisor_id, can_extend_time, can_terminate_attempt, can_approve_resume, status, profiles!exam_supervisors_supervisor_id_fkey(full_name, username)")
+        .select(
+          "id, session_id, supervisor_id, can_extend_time, can_terminate_attempt, can_approve_resume, status, profiles!exam_supervisors_supervisor_id_fkey(full_name, username)"
+        )
         .eq("exam_id", id),
       admin
         .from("exam_tokens")
-        .select("id, session_id, token_hint, generation_mode, usage_policy, max_uses, use_count, valid_from, valid_until, status, revoked_at, created_at")
+        .select(
+          "id, session_id, token_hint, generation_mode, usage_policy, max_uses, use_count, valid_from, valid_until, status, revoked_at, created_at"
+        )
         .eq("exam_id", id)
         .order("created_at", { ascending: false }),
     ]);
@@ -57,7 +83,9 @@ export async function GET(
 }
 
 const patchExamSchema = z.object({
-  status: z.enum(["draft", "scheduled", "active", "paused", "completed", "cancelled", "archived"]).optional(),
+  status: z
+    .enum(["draft", "scheduled", "active", "paused", "completed", "cancelled", "archived"])
+    .optional(),
   cancellation_reason: z.string().max(500).optional(),
   face_verification_enabled: z.boolean().optional(),
   results_published: z.boolean().optional(),
@@ -84,7 +112,7 @@ export async function PATCH(
   const { data: exam } = await admin.from("exams").select("*").eq("id", id).single();
   if (!exam) return NextResponse.json({ error: "Ujian tidak ditemukan" }, { status: 404 });
 
-  if (auth.ctx.profile.role !== "super_admin" && exam.school_id !== auth.ctx.profile.school_id) {
+  if (!(await canTeacherAccessExam(admin, auth.ctx, exam))) {
     return NextResponse.json({ error: "Akses ditolak" }, { status: 403 });
   }
 
@@ -103,7 +131,6 @@ export async function PATCH(
     if (parsed.data.cancellation_reason) {
       updates.cancellation_reason = parsed.data.cancellation_reason;
     }
-    // Sync session statuses when activating/pausing/completing/cancelling exam
     if (["active", "paused", "completed", "cancelled"].includes(parsed.data.status)) {
       await admin
         .from("exam_sessions")
@@ -129,21 +156,24 @@ export async function PATCH(
       );
     }
 
-    updates.starts_at = startsAtDate.toISOString();
-    updates.ends_at = endsAtDate.toISOString();
-
-    let sessionQuery = admin
-      .from("exam_sessions")
-      .update({
-        starts_at: startsAtDate.toISOString(),
-        ends_at: endsAtDate.toISOString(),
-      })
-      .eq("exam_id", id);
+    const startIso = startsAtDate.toISOString();
+    const endIso = endsAtDate.toISOString();
 
     if (parsed.data.session_id) {
-      sessionQuery = sessionQuery.eq("id", parsed.data.session_id);
+      const { error: sessUpdErr } = await admin
+        .from("exam_sessions")
+        .update({ starts_at: startIso, ends_at: endIso })
+        .eq("exam_id", id)
+        .eq("id", parsed.data.session_id);
+      if (sessUpdErr) return NextResponse.json({ error: sessUpdErr.message }, { status: 400 });
+    } else {
+      updates.starts_at = startIso;
+      updates.ends_at = endIso;
+      await admin
+        .from("exam_sessions")
+        .update({ starts_at: startIso, ends_at: endIso })
+        .eq("exam_id", id);
     }
-    await sessionQuery;
   }
 
   const { data: updated, error } = await admin
@@ -170,9 +200,6 @@ export async function PATCH(
 
 const uuidParamSchema = z.string().uuid();
 
-/**
- * Deletes an exam (and cascading sessions/tokens/attempts if forced) after checking tenant & teacher permissions.
- */
 export async function DELETE(
   request: NextRequest,
   context: { params: Promise<{ id: string }> }
@@ -187,8 +214,7 @@ export async function DELETE(
 
   const body = await request.json().catch(() => null);
   const force =
-    body?.force === true ||
-    request.nextUrl.searchParams.get("force") === "true";
+    body?.force === true || request.nextUrl.searchParams.get("force") === "true";
 
   const admin = createSupabaseAdminClient();
   const { data: exam } = await admin
@@ -201,39 +227,11 @@ export async function DELETE(
     return NextResponse.json({ error: "Ujian tidak ditemukan" }, { status: 404 });
   }
 
-  if (
-    auth.ctx.profile.role !== "super_admin" &&
-    exam.school_id !== auth.ctx.profile.school_id
-  ) {
-    return NextResponse.json({ error: "Akses ditolak lintas sekolah" }, { status: 403 });
-  }
-
-  if (
-    auth.ctx.profile.role === "teacher" &&
-    exam.created_by !== auth.ctx.userId
-  ) {
-    const { data: teacher } = await admin
-      .from("teachers")
-      .select("id")
-      .eq("profile_id", auth.ctx.userId)
-      .maybeSingle();
-
-    const { data: assignedSubject } = teacher
-      ? await admin
-          .from("teacher_subjects")
-          .select("id")
-          .eq("teacher_id", teacher.id)
-          .eq("subject_id", exam.subject_id)
-          .eq("status", "active")
-          .maybeSingle()
-      : { data: null };
-
-    if (!assignedSubject) {
-      return NextResponse.json(
-        { error: "Anda tidak memiliki kewenangan menghapus ujian pada mata pelajaran ini." },
-        { status: 403 }
-      );
-    }
+  if (!(await canTeacherAccessExam(admin, auth.ctx, exam))) {
+    return NextResponse.json(
+      { error: "Anda tidak memiliki kewenangan menghapus ujian ini." },
+      { status: 403 }
+    );
   }
 
   const { count: attemptsCount, error: countErr } = await admin

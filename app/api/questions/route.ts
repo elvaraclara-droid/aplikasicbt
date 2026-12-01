@@ -1,15 +1,24 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { z } from "zod";
 import { requireRoleApi } from "@/lib/auth/session";
+import {
+  canTeacherAccessSubject,
+  getTeacherScope,
+  resolveTargetSchoolId,
+} from "@/lib/auth/tenant-scope";
 import { createSupabaseAdminClient } from "@/lib/supabase/admin";
 import { sanitizeRichHtml, stripHtmlToPlainText } from "@/lib/security/html-sanitizer";
 import { recordAuditLog } from "@/lib/security/audit";
+import { validateQuestionAnswerStructure } from "@/lib/questions/validation";
 
 export async function GET(request: NextRequest) {
   const auth = await requireRoleApi(["teacher", "school_admin", "super_admin"]);
   if (!auth.ok) return auth.response;
 
-  const schoolId = auth.ctx.profile.school_id;
+  const schoolId = resolveTargetSchoolId(
+    auth.ctx,
+    request.nextUrl.searchParams.get("schoolId")
+  );
   if (!schoolId) {
     return NextResponse.json({ error: "school_id diperlukan" }, { status: 400 });
   }
@@ -18,27 +27,9 @@ export async function GET(request: NextRequest) {
   const subjectId = request.nextUrl.searchParams.get("subjectId");
   const qType = request.nextUrl.searchParams.get("type");
   const difficulty = request.nextUrl.searchParams.get("difficulty");
-  const q = request.nextUrl.searchParams.get("q")?.trim().toLowerCase() || "";
+  const q = request.nextUrl.searchParams.get("q")?.trim() || "";
 
   const admin = createSupabaseAdminClient();
-
-  // If teacher, enforce assigned subjects scope
-  let allowedSubjectIds: string[] | null = null;
-  if (auth.ctx.profile.role === "teacher") {
-    const { data: teacher } = await admin
-      .from("teachers")
-      .select("id")
-      .eq("profile_id", auth.ctx.userId)
-      .maybeSingle();
-    if (teacher) {
-      const { data: assigned } = await admin
-        .from("teacher_subjects")
-        .select("subject_id")
-        .eq("teacher_id", teacher.id)
-        .eq("status", "active");
-      allowedSubjectIds = (assigned || []).map((a) => a.subject_id);
-    }
-  }
 
   let query = admin
     .from("questions")
@@ -50,12 +41,28 @@ export async function GET(request: NextRequest) {
     .order("created_at", { ascending: false })
     .limit(500);
 
+  if (auth.ctx.profile.role === "teacher") {
+    const scope = await getTeacherScope(admin, auth.ctx.userId);
+    if (scope.subjectIds.length > 0) {
+      query = query.or(
+        `created_by.eq.${auth.ctx.userId},subject_id.in.(${scope.subjectIds.join(",")})`
+      );
+    } else {
+      query = query.eq("created_by", auth.ctx.userId);
+    }
+  }
+
   if (bankId) query = query.eq("bank_id", bankId);
   if (subjectId) query = query.eq("subject_id", subjectId);
   if (qType) query = query.eq("question_type", qType);
   if (difficulty) query = query.eq("difficulty", difficulty);
-  if (allowedSubjectIds && allowedSubjectIds.length > 0) {
-    query = query.in("subject_id", allowedSubjectIds);
+
+  // Filter on server before limit(500) so questions beyond row 500 still show up in search
+  if (q) {
+    const escaped = q.replace(/[%_\\]/g, "\\$&").replace(/[,()]/g, " ");
+    query = query.or(
+      `stem_plain.ilike.%${escaped}%,topic.ilike.%${escaped}%,competency.ilike.%${escaped}%`
+    );
   }
 
   const { data, error } = await query;
@@ -63,25 +70,11 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({ error: error.message }, { status: 500 });
   }
 
-  interface QuestionFilterRow {
-    stem_plain?: string | null;
-    topic?: string | null;
-    competency?: string | null;
-  }
-
-  const filtered = q
-    ? ((data || []) as QuestionFilterRow[]).filter(
-        (item) =>
-          (item.stem_plain || "").toLowerCase().includes(q) ||
-          (item.topic || "").toLowerCase().includes(q) ||
-          (item.competency || "").toLowerCase().includes(q)
-      )
-    : data || [];
-
-  return NextResponse.json({ questions: filtered });
+  return NextResponse.json({ questions: data || [] });
 }
 
 const createQuestionSchema = z.object({
+  school_id: z.string().uuid().optional().nullable(),
   bank_id: z.string().uuid(),
   category_id: z.string().uuid().optional().nullable(),
   subject_id: z.string().uuid(),
@@ -121,11 +114,6 @@ export async function POST(request: NextRequest) {
   const auth = await requireRoleApi(["teacher", "school_admin", "super_admin"]);
   if (!auth.ok) return auth.response;
 
-  const schoolId = auth.ctx.profile.school_id;
-  if (!schoolId) {
-    return NextResponse.json({ error: "school_id diperlukan" }, { status: 400 });
-  }
-
   const body = await request.json().catch(() => null);
   const parsed = createQuestionSchema.safeParse(body);
   if (!parsed.success) {
@@ -136,56 +124,65 @@ export async function POST(request: NextRequest) {
   }
 
   const data = parsed.data;
-  const admin = createSupabaseAdminClient();
-
-  if (auth.ctx.profile.role === "teacher") {
-    const { data: teacher } = await admin
-      .from("teachers")
-      .select("id")
-      .eq("profile_id", auth.ctx.userId)
-      .maybeSingle();
-    if (teacher) {
-      const { data: assigned } = await admin
-        .from("teacher_subjects")
-        .select("id")
-        .eq("teacher_id", teacher.id)
-        .eq("subject_id", data.subject_id)
-        .eq("status", "active")
-        .maybeSingle();
-      if (!assigned) {
-        return NextResponse.json(
-          { error: "Guru tidak memiliki kewenangan pada mata pelajaran ini." },
-          { status: 403 }
-        );
-      }
-    }
+  const schoolId = resolveTargetSchoolId(auth.ctx, data.school_id);
+  if (!schoolId) {
+    return NextResponse.json({ error: "school_id diperlukan" }, { status: 400 });
   }
 
-  // Validate options/statements per question type
-  if (data.question_type === "single_choice") {
-    const opts = data.options || [];
-    if (opts.length < 2 || opts.filter((o) => o.is_correct).length !== 1) {
-      return NextResponse.json(
-        { error: "Pilihan ganda tunggal wajib memiliki minimal 2 opsi dan tepat 1 jawaban benar." },
-        { status: 400 }
-      );
-    }
-  } else if (data.question_type === "mcma") {
-    const opts = data.options || [];
-    if (opts.length < 2 || opts.filter((o) => o.is_correct).length < 1) {
-      return NextResponse.json(
-        { error: "Soal MCMA wajib memiliki minimal 2 opsi dan minimal 1 jawaban benar." },
-        { status: 400 }
-      );
-    }
-  } else if (data.question_type === "true_false") {
-    const stmts = data.statements || [];
-    if (stmts.length < 1) {
-      return NextResponse.json(
-        { error: "Soal Benar/Salah wajib memiliki minimal 1 pernyataan." },
-        { status: 400 }
-      );
-    }
+  const admin = createSupabaseAdminClient();
+
+  const [{ data: bank }, { data: subject }, categoryCheck, classCheck] = await Promise.all([
+    admin
+      .from("question_banks")
+      .select("id, subject_id")
+      .eq("id", data.bank_id)
+      .eq("school_id", schoolId)
+      .maybeSingle(),
+    admin
+      .from("subjects")
+      .select("id")
+      .eq("id", data.subject_id)
+      .eq("school_id", schoolId)
+      .maybeSingle(),
+    data.category_id
+      ? admin
+          .from("question_categories")
+          .select("id")
+          .eq("id", data.category_id)
+          .eq("school_id", schoolId)
+          .maybeSingle()
+      : Promise.resolve({ data: { id: "ok" } }),
+    data.class_id
+      ? admin
+          .from("classes")
+          .select("id")
+          .eq("id", data.class_id)
+          .eq("school_id", schoolId)
+          .maybeSingle()
+      : Promise.resolve({ data: { id: "ok" } }),
+  ]);
+
+  if (!bank || !subject || !categoryCheck.data || !classCheck.data) {
+    return NextResponse.json(
+      { error: "Bank soal, mata pelajaran, kategori, atau kelas lintas sekolah tidak valid." },
+      { status: 403 }
+    );
+  }
+
+  if (!(await canTeacherAccessSubject(admin, auth.ctx, schoolId, data.subject_id))) {
+    return NextResponse.json(
+      { error: "Guru tidak memiliki kewenangan pada mata pelajaran ini." },
+      { status: 403 }
+    );
+  }
+
+  const structError = validateQuestionAnswerStructure({
+    questionType: data.question_type,
+    options: data.options,
+    statements: data.statements,
+  });
+  if (structError) {
+    return NextResponse.json({ error: structError }, { status: 400 });
   }
 
   const sanitizedStem = sanitizeRichHtml(data.stem_html);
@@ -223,7 +220,7 @@ export async function POST(request: NextRequest) {
   }
 
   if (data.options?.length && ["single_choice", "mcma"].includes(data.question_type)) {
-    await admin.from("question_options").insert(
+    const { error: optErr } = await admin.from("question_options").insert(
       data.options.map((opt, idx) => ({
         school_id: schoolId,
         question_id: question.id,
@@ -234,10 +231,14 @@ export async function POST(request: NextRequest) {
         created_by: auth.ctx.userId,
       }))
     );
+    if (optErr) {
+      await admin.from("questions").delete().eq("id", question.id);
+      return NextResponse.json({ error: optErr.message }, { status: 400 });
+    }
   }
 
   if (data.statements?.length && data.question_type === "true_false") {
-    await admin.from("question_statements").insert(
+    const { error: stmtErr } = await admin.from("question_statements").insert(
       data.statements.map((stmt, idx) => ({
         school_id: schoolId,
         question_id: question.id,
@@ -248,6 +249,10 @@ export async function POST(request: NextRequest) {
         created_by: auth.ctx.userId,
       }))
     );
+    if (stmtErr) {
+      await admin.from("questions").delete().eq("id", question.id);
+      return NextResponse.json({ error: stmtErr.message }, { status: 400 });
+    }
   }
 
   await recordAuditLog({

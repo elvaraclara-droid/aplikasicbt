@@ -1,4 +1,5 @@
 import "server-only";
+import { cookies } from "next/headers";
 import { NextResponse, type NextRequest } from "next/server";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
 import { createSupabaseAdminClient } from "@/lib/supabase/admin";
@@ -13,10 +14,32 @@ import type { ProfileRecord, UserRole } from "@/types/database";
 export interface AuthenticatedContext {
   userId: string;
   profile: ProfileRecord;
+  sessionTokenId: string | null;
 }
 
 const PROFILE_SELECT_COLUMNS =
   "id, school_id, role, username, full_name, display_email, phone, avatar_path, status, is_active, must_change_password, last_login_at, created_at, updated_at";
+
+async function isTrackedSessionActive(
+  admin: ReturnType<typeof createSupabaseAdminClient>,
+  userId: string,
+  sessionTokenId: string | null
+): Promise<boolean> {
+  if (!sessionTokenId) return true;
+  const { data: sessionRow } = await admin
+    .from("user_sessions")
+    .select("is_active, expires_at")
+    .eq("user_id", userId)
+    .eq("session_token_id", sessionTokenId)
+    .maybeSingle();
+
+  if (!sessionRow) return true;
+  if (!sessionRow.is_active) return false;
+  if (sessionRow.expires_at && new Date(sessionRow.expires_at).getTime() <= Date.now()) {
+    return false;
+  }
+  return true;
+}
 
 export async function getAuthenticatedContext(): Promise<AuthenticatedContext | null> {
   if (!isSupabasePublicConfigured()) {
@@ -24,7 +47,11 @@ export async function getAuthenticatedContext(): Promise<AuthenticatedContext | 
   }
 
   try {
-    const supabase = await createSupabaseServerClient();
+    const [supabase, cookieStore] = await Promise.all([
+      createSupabaseServerClient(),
+      cookies(),
+    ]);
+    const sessionTokenId = cookieStore.get("cbt_session_token_id")?.value || null;
     const {
       data: { user },
       error,
@@ -35,19 +62,29 @@ export async function getAuthenticatedContext(): Promise<AuthenticatedContext | 
     }
 
     const admin = createSupabaseAdminClient();
-    const { data: profile, error: profileErr } = await admin
-      .from("profiles")
-      .select(PROFILE_SELECT_COLUMNS)
-      .eq("id", user.id)
-      .maybeSingle();
+    const [{ data: profile, error: profileErr }, sessionActive] = await Promise.all([
+      admin
+        .from("profiles")
+        .select(PROFILE_SELECT_COLUMNS)
+        .eq("id", user.id)
+        .maybeSingle(),
+      isTrackedSessionActive(admin, user.id, sessionTokenId),
+    ]);
 
-    if (profileErr || !profile || !profile.is_active || profile.status !== "active") {
+    if (
+      !sessionActive ||
+      profileErr ||
+      !profile ||
+      !profile.is_active ||
+      profile.status !== "active"
+    ) {
       return null;
     }
 
     return {
       userId: user.id,
       profile: profile as ProfileRecord,
+      sessionTokenId,
     };
   } catch {
     return null;
@@ -165,7 +202,11 @@ export async function requireFastStudentExamSession(
       ) {
         return {
           ok: true,
-          ctx: { userId: verified.uid, profile: profile as ProfileRecord },
+          ctx: {
+            userId: verified.uid,
+            profile: profile as ProfileRecord,
+            sessionTokenId: verified.stid,
+          },
           fastAuth: true,
         };
       }
@@ -175,6 +216,20 @@ export async function requireFastStudentExamSession(
   const fallback = await requireRoleApi(["student"]);
   if (!fallback.ok) return fallback;
   return { ...fallback, fastAuth: false };
+}
+
+/**
+ * Verifies single-session binding on an active exam attempt so a revoked or stripped-cookie
+ * previous device cannot continue mutating the exam once replaced by a newer login.
+ */
+export function isAttemptSessionSuperseded(params: {
+  attemptActiveSessionTokenId: string | null | undefined;
+  requestSessionTokenId: string | null | undefined;
+  allowMultipleSessions?: boolean;
+}): boolean {
+  if (params.allowMultipleSessions) return false;
+  if (!params.attemptActiveSessionTokenId) return false;
+  return params.requestSessionTokenId !== params.attemptActiveSessionTokenId;
 }
 
 export function getRoleHomePath(role: UserRole): string {

@@ -1,11 +1,16 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { z } from "zod";
 import { requireRoleApi } from "@/lib/auth/session";
+import {
+  canTeacherAccessSubject,
+  getTeacherScope,
+  resolveTargetSchoolId,
+} from "@/lib/auth/tenant-scope";
 import { createSupabaseAdminClient } from "@/lib/supabase/admin";
 import { recordAuditLog } from "@/lib/security/audit";
 import { normalizeDisplayedQuestionCount } from "@/lib/exams/question-selection";
 
-export async function GET() {
+export async function GET(request: NextRequest) {
   const auth = await requireRoleApi([
     "school_admin",
     "teacher",
@@ -17,7 +22,10 @@ export async function GET() {
 
   const admin = createSupabaseAdminClient();
   const role = auth.ctx.profile.role;
-  const schoolId = auth.ctx.profile.school_id;
+  const schoolId = resolveTargetSchoolId(
+    auth.ctx,
+    request.nextUrl.searchParams.get("schoolId")
+  );
 
   if (role === "student") {
     const { data: student } = await admin
@@ -25,39 +33,52 @@ export async function GET() {
       .select("id")
       .eq("profile_id", auth.ctx.userId)
       .single();
-    if (!student) return NextResponse.json({ exams: [] });
+    if (!student) return NextResponse.json({ exams: [], enrollments: [], attempts: [], publishedResults: [] });
 
-    const { data: enrollments } = await admin
-      .from("exam_session_students")
-      .select("exam_id, session_id, status, retake_allowed, exam_sessions(id, name, session_number, starts_at, ends_at, status), exams(id, title, description, exam_date, starts_at, ends_at, duration_minutes, total_questions, status, face_verification_enabled, subjects(name, code))")
-      .eq("student_id", student.id)
-      .eq("status", "enrolled");
-
-    const { data: attempts } = await admin
-      .from("exam_attempts")
-      .select("id, exam_id, session_id, attempt_number, status, face_verification_status, started_at, deadline_at, submitted_at")
-      .eq("student_id", student.id)
-      .order("attempt_number", { ascending: false });
-
-    const { data: results } = await admin
-      .from("exam_results")
-      .select("exam_id, attempt_id, total_score, max_possible_score, percentage, is_passed, is_published, published_at")
-      .eq("student_id", student.id)
-      .eq("is_published", true);
+    const [{ data: enrollments }, { data: attempts }, { data: results }] = await Promise.all([
+      admin
+        .from("exam_session_students")
+        .select(
+          "exam_id, session_id, status, retake_allowed, extra_attempts_granted, exam_sessions(id, name, session_number, starts_at, ends_at, status), exams(id, title, description, exam_date, starts_at, ends_at, duration_minutes, total_questions, max_attempts, retake_policy, status, face_verification_enabled, subjects(name, code))"
+        )
+        .eq("student_id", student.id)
+        .eq("status", "enrolled"),
+      admin
+        .from("exam_attempts")
+        .select(
+          "id, exam_id, session_id, attempt_number, status, face_verification_status, started_at, deadline_at, submitted_at"
+        )
+        .eq("student_id", student.id)
+        .order("attempt_number", { ascending: false }),
+      admin
+        .from("exam_results")
+        .select(
+          "exam_id, attempt_id, total_score, max_possible_score, percentage, is_passed, is_published, published_at, created_at"
+        )
+        .eq("student_id", student.id)
+        .eq("is_published", true),
+    ]);
 
     return NextResponse.json({
       enrollments: enrollments || [],
       attempts: attempts || [],
       publishedResults: results || [],
+      mustChangePassword: Boolean(auth.ctx.profile.must_change_password),
     });
+  }
+
+  if (role !== "super_admin" && !schoolId) {
+    return NextResponse.json({ error: "school_id diperlukan" }, { status: 400 });
   }
 
   let query = admin
     .from("exams")
-    .select("*, subjects(name, code), classes(name), exam_sessions(id, name, session_number, starts_at, ends_at, status, max_participants)")
+    .select(
+      "*, subjects(name, code), classes(name), exam_sessions(id, name, session_number, starts_at, ends_at, status, max_participants)"
+    )
     .order("exam_date", { ascending: false });
 
-  if (schoolId && role !== "super_admin") {
+  if (schoolId) {
     query = query.eq("school_id", schoolId);
   }
 
@@ -67,29 +88,19 @@ export async function GET() {
       .select("exam_id")
       .eq("supervisor_id", auth.ctx.userId)
       .eq("status", "assigned");
-    const ids = (assigned || []).map((a) => a.exam_id);
+    const ids = Array.from(new Set((assigned || []).map((a) => a.exam_id)));
     if (ids.length === 0) return NextResponse.json({ exams: [] });
     query = query.in("id", ids);
   }
 
   if (role === "teacher") {
-    const { data: teacher } = await admin
-      .from("teachers")
-      .select("id")
-      .eq("profile_id", auth.ctx.userId)
-      .maybeSingle();
-    if (teacher) {
-      const { data: assigned } = await admin
-        .from("teacher_subjects")
-        .select("subject_id")
-        .eq("teacher_id", teacher.id)
-        .eq("status", "active");
-      const subjectIds = (assigned || []).map((a) => a.subject_id);
-      if (subjectIds.length > 0) {
-        query = query.in("subject_id", subjectIds);
-      } else {
-        query = query.eq("created_by", auth.ctx.userId);
-      }
+    const scope = await getTeacherScope(admin, auth.ctx.userId);
+    if (scope.subjectIds.length > 0) {
+      query = query.or(
+        `created_by.eq.${auth.ctx.userId},subject_id.in.(${scope.subjectIds.join(",")})`
+      );
+    } else {
+      query = query.eq("created_by", auth.ctx.userId);
     }
   }
 
@@ -100,6 +111,7 @@ export async function GET() {
 }
 
 const createExamSchema = z.object({
+  school_id: z.string().uuid().optional().nullable(),
   title: z.string().min(3).max(200),
   subject_id: z.string().uuid(),
   class_id: z.string().uuid().optional().nullable(),
@@ -119,7 +131,7 @@ const createExamSchema = z.object({
   shuffle_options: z.boolean().default(true),
   mcma_scoring_mode: z.enum(["exact_match", "partial_credit"]).default("partial_credit"),
   allow_negative_score: z.boolean().default(false),
-  face_verification_enabled: z.boolean().default(false), // ALWAYS OFF BY DEFAULT
+  face_verification_enabled: z.boolean().default(false),
   show_result_immediately: z.boolean().default(false),
   anti_cheat_config: z
     .object({
@@ -154,11 +166,6 @@ export async function POST(request: NextRequest) {
   const auth = await requireRoleApi(["school_admin", "teacher", "super_admin"]);
   if (!auth.ok) return auth.response;
 
-  const schoolId = auth.ctx.profile.school_id;
-  if (!schoolId) {
-    return NextResponse.json({ error: "school_id diperlukan" }, { status: 400 });
-  }
-
   const body = await request.json().catch(() => null);
   const parsed = createExamSchema.safeParse(body);
   if (!parsed.success) {
@@ -169,6 +176,11 @@ export async function POST(request: NextRequest) {
   }
 
   const data = parsed.data;
+  const schoolId = resolveTargetSchoolId(auth.ctx, data.school_id);
+  if (!schoolId) {
+    return NextResponse.json({ error: "school_id diperlukan" }, { status: 400 });
+  }
+
   const admin = createSupabaseAdminClient();
 
   if (new Date(data.ends_at) <= new Date(data.starts_at)) {
@@ -178,6 +190,15 @@ export async function POST(request: NextRequest) {
     );
   }
 
+  for (const sess of data.sessions) {
+    if (new Date(sess.ends_at) <= new Date(sess.starts_at)) {
+      return NextResponse.json(
+        { error: `Waktu selesai ${sess.name} harus lebih besar dari waktu mulai.` },
+        { status: 400 }
+      );
+    }
+  }
+
   const uniqueQuestionIds = Array.from(new Set(data.question_ids));
   const countCheck = normalizeDisplayedQuestionCount(
     uniqueQuestionIds.length,
@@ -185,6 +206,56 @@ export async function POST(request: NextRequest) {
   );
   if (!countCheck.valid) {
     return NextResponse.json({ error: countCheck.error }, { status: 400 });
+  }
+
+  // Verify subject & optional foreign keys belong to target school
+  const [{ data: subject }, classCheck, ayCheck, semCheck, parentCheck, { data: qRows }] =
+    await Promise.all([
+      admin
+        .from("subjects")
+        .select("id")
+        .eq("id", data.subject_id)
+        .eq("school_id", schoolId)
+        .maybeSingle(),
+      data.class_id
+        ? admin.from("classes").select("id").eq("id", data.class_id).eq("school_id", schoolId).maybeSingle()
+        : Promise.resolve({ data: { id: "ok" } }),
+      data.academic_year_id
+        ? admin.from("academic_years").select("id").eq("id", data.academic_year_id).eq("school_id", schoolId).maybeSingle()
+        : Promise.resolve({ data: { id: "ok" } }),
+      data.semester_id
+        ? admin.from("semesters").select("id").eq("id", data.semester_id).eq("school_id", schoolId).maybeSingle()
+        : Promise.resolve({ data: { id: "ok" } }),
+      data.parent_exam_id
+        ? admin.from("exams").select("id").eq("id", data.parent_exam_id).eq("school_id", schoolId).maybeSingle()
+        : Promise.resolve({ data: { id: "ok" } }),
+      admin
+        .from("questions")
+        .select("id, default_weight")
+        .eq("school_id", schoolId)
+        .in("id", uniqueQuestionIds),
+    ]);
+
+  if (!subject) {
+    return NextResponse.json({ error: "Mata pelajaran tidak ditemukan pada sekolah ini." }, { status: 404 });
+  }
+  if (!classCheck.data || !ayCheck.data || !semCheck.data || !parentCheck.data) {
+    return NextResponse.json({ error: "Referensi kelas/semester/ujian induk lintas sekolah ditolak." }, { status: 403 });
+  }
+
+  const teacherAllowed = await canTeacherAccessSubject(admin, auth.ctx, schoolId, data.subject_id);
+  if (!teacherAllowed) {
+    return NextResponse.json(
+      { error: "Anda tidak memiliki penugasan pada mata pelajaran ini." },
+      { status: 403 }
+    );
+  }
+
+  if (!qRows || qRows.length !== uniqueQuestionIds.length) {
+    return NextResponse.json(
+      { error: "Sebagian soal tidak ditemukan atau bukan milik sekolah Anda." },
+      { status: 403 }
+    );
   }
 
   const { data: exam, error: examErr } = await admin
@@ -225,14 +296,8 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: examErr?.message || "Gagal membuat ujian" }, { status: 400 });
   }
 
-  // Fetch default weights of chosen questions
-  const { data: qRows } = await admin
-    .from("questions")
-    .select("id, default_weight")
-    .in("id", uniqueQuestionIds);
   const weightLookup = new Map((qRows || []).map((q) => [q.id, q.default_weight]));
-
-  await admin.from("exam_questions").insert(
+  const { error: eqInsertErr } = await admin.from("exam_questions").insert(
     uniqueQuestionIds.map((qId, idx) => ({
       school_id: schoolId,
       exam_id: exam.id,
@@ -242,6 +307,11 @@ export async function POST(request: NextRequest) {
       created_by: auth.ctx.userId,
     }))
   );
+
+  if (eqInsertErr) {
+    await admin.from("exams").delete().eq("id", exam.id);
+    return NextResponse.json({ error: eqInsertErr.message }, { status: 400 });
+  }
 
   const { data: createdSessions, error: sessErr } = await admin
     .from("exam_sessions")
@@ -262,6 +332,7 @@ export async function POST(request: NextRequest) {
     .select("*");
 
   if (sessErr) {
+    await admin.from("exams").delete().eq("id", exam.id);
     return NextResponse.json({ error: sessErr.message }, { status: 400 });
   }
 

@@ -1,5 +1,6 @@
 import mammoth from "mammoth";
 import { parse, type HTMLElement } from "node-html-parser";
+import { containsMathDelimiters } from "@/lib/exam/math-scan";
 import {
   sanitizeRichHtml,
   stripHtmlToPlainText,
@@ -334,10 +335,6 @@ function collectOrderedSlots(fields: QuestionFieldBag): Array<{
     }
   }
   return result;
-}
-
-function containsMathDelimiters(text: string): boolean {
-  return /(?<!\\)\$[^$\n]+?\$/.test(text);
 }
 
 function normalizeFieldsToQuestion(

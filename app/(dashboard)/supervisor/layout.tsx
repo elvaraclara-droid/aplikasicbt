@@ -1,5 +1,5 @@
 import { redirect } from "next/navigation";
-import { Eye, LayoutDashboard } from "lucide-react";
+import { Eye } from "lucide-react";
 import { getAuthenticatedContext, getRoleHomePath } from "@/lib/auth/session";
 import { createSupabaseAdminClient } from "@/lib/supabase/admin";
 import { loadSchoolBranding } from "@/lib/schools/logo";
@@ -27,12 +27,7 @@ export default async function SupervisorLayout({
       navItems={[
         {
           href: "/supervisor",
-          label: "Ujian Ditugaskan",
-          icon: <LayoutDashboard className="h-4 w-4" />,
-        },
-        {
-          href: "/supervisor",
-          label: "Pemantauan Langsung",
+          label: "Pemantauan Ujian",
           icon: <Eye className="h-4 w-4" />,
         },
       ]}

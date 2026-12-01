@@ -1,6 +1,9 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { z } from "zod";
-import { requireRoleApi } from "@/lib/auth/session";
+import {
+  isAttemptSessionSuperseded,
+  requireFastStudentExamSession,
+} from "@/lib/auth/session";
 import { createSupabaseAdminClient } from "@/lib/supabase/admin";
 import {
   evaluateSecurityRisk,
@@ -31,7 +34,7 @@ export async function POST(
   request: NextRequest,
   context: { params: Promise<{ attemptId: string }> }
 ) {
-  const auth = await requireRoleApi(["student"]);
+  const auth = await requireFastStudentExamSession(request);
   if (!auth.ok) return auth.response;
 
   const { attemptId } = await context.params;
@@ -63,10 +66,6 @@ export async function POST(
     return NextResponse.json({ error: "Attempt tidak ditemukan" }, { status: 404 });
   }
 
-  if (["SUBMITTED", "TERMINATED"].includes(attempt.status)) {
-    return NextResponse.json({ ok: true, attemptStatus: attempt.status });
-  }
-
   const { data: exam } = await admin
     .from("exams")
     .select("anti_cheat_config")
@@ -74,10 +73,91 @@ export async function POST(
     .single();
 
   const config = (exam?.anti_cheat_config || {}) as Partial<AntiCheatConfig>;
-  const evaluation = evaluateSecurityRisk({
+  const reqSessionTokenId =
+    auth.ctx.sessionTokenId || request.cookies.get("cbt_session_token_id")?.value || null;
+
+  if (
+    isAttemptSessionSuperseded({
+      attemptActiveSessionTokenId: attempt.active_session_token_id,
+      requestSessionTokenId: reqSessionTokenId,
+      allowMultipleSessions: Boolean(config.allow_multiple_sessions),
+    })
+  ) {
+    return NextResponse.json(
+      { error: "Sesi ujian telah digantikan login perangkat lain." },
+      { status: 401 }
+    );
+  }
+
+  if (["SUBMITTED", "TERMINATED"].includes(attempt.status)) {
+    return NextResponse.json({ ok: true, attemptStatus: attempt.status });
+  }
+
+  // Evaluate violation baseline since the latest supervisor RESUME_APPROVED / MANUAL_FACE_APPROVED
+  // so resumed students are not instantly re-locked on the first subsequent minor violation.
+  let violationsSinceLastResume: number | null = null;
+  const { data: lastApproval } = await admin
+    .from("supervisor_actions")
+    .select("server_timestamp")
+    .eq("attempt_id", attempt.id)
+    .in("action_type", ["RESUME_APPROVED", "MANUAL_FACE_APPROVED"])
+    .order("server_timestamp", { ascending: false })
+    .limit(1)
+    .maybeSingle();
+
+  if (lastApproval?.server_timestamp) {
+    const { count: recentViolationCount } = await admin
+      .from("exam_security_events")
+      .select("id", { head: true, count: "exact" })
+      .eq("attempt_id", attempt.id)
+      .gt("risk_points", 0)
+      .gt("server_timestamp", lastApproval.server_timestamp);
+    violationsSinceLastResume = recentViolationCount ?? 0;
+  }
+
+  const initialEvaluation = evaluateSecurityRisk({
     currentRiskScore: attempt.risk_score || 0,
     currentViolationCount: attempt.violation_count || 0,
+    violationsSinceLastResume,
     currentStatus: attempt.status as AttemptStatus,
+    eventType: parsed.data.eventType as SecurityEventType,
+    config,
+  });
+
+  // Atomically increment counters in DB first so concurrent Alt+Tab events do not drop increments
+  let atomicRiskScore = initialEvaluation.newRiskScore;
+  let atomicViolationCount = initialEvaluation.newViolationCount;
+  let latestAttemptStatus = attempt.status as AttemptStatus;
+
+  const { data: atomicRows, error: atomicErr } = await admin.rpc(
+    "record_security_violation_atomic",
+    {
+      p_attempt_id: attempt.id,
+      p_points: initialEvaluation.eventPoints,
+    }
+  );
+
+  if (!atomicErr && Array.isArray(atomicRows) && atomicRows[0]) {
+    const row = atomicRows[0] as {
+      new_risk_score: number;
+      new_violation_count: number;
+      current_status: AttemptStatus;
+    };
+    atomicRiskScore = row.new_risk_score;
+    atomicViolationCount = row.new_violation_count;
+    latestAttemptStatus = row.current_status;
+  }
+
+  const effectiveAfterCount =
+    violationsSinceLastResume !== null
+      ? violationsSinceLastResume + (initialEvaluation.eventPoints > 0 ? 1 : 0)
+      : atomicViolationCount;
+
+  const finalEval = evaluateSecurityRisk({
+    currentRiskScore: Math.max(0, atomicRiskScore - initialEvaluation.eventPoints),
+    currentViolationCount: Math.max(0, atomicViolationCount - (initialEvaluation.eventPoints > 0 ? 1 : 0)),
+    violationsSinceLastResume: Math.max(0, effectiveAfterCount - (initialEvaluation.eventPoints > 0 ? 1 : 0)),
+    currentStatus: latestAttemptStatus,
     eventType: parsed.data.eventType as SecurityEventType,
     config,
   });
@@ -94,10 +174,10 @@ export async function POST(
     user_id: auth.ctx.userId,
     student_id: attempt.student_id,
     event_type: parsed.data.eventType,
-    risk_level: evaluation.eventRiskLevel,
-    risk_points: evaluation.eventPoints,
+    risk_level: finalEval.eventRiskLevel,
+    risk_points: finalEval.eventPoints,
     duration_seconds: parsed.data.durationSeconds,
-    occurrence_count: evaluation.newViolationCount,
+    occurrence_count: atomicViolationCount,
     metadata: {
       ...(parsed.data.metadata || {}),
       ip_address: ipAddress,
@@ -106,11 +186,14 @@ export async function POST(
   });
 
   const attemptUpdates: Record<string, unknown> = {
-    risk_score: evaluation.newRiskScore,
-    violation_count: evaluation.newViolationCount,
-    risk_level: evaluation.newRiskLevel,
+    risk_level: finalEval.newRiskLevel,
     server_timestamp: new Date().toISOString(),
   };
+
+  if (atomicErr) {
+    attemptUpdates.risk_score = atomicRiskScore;
+    attemptUpdates.violation_count = atomicViolationCount;
+  }
 
   if (parsed.data.eventType === "DISCONNECTED") {
     attemptUpdates.connection_status = "offline";
@@ -118,9 +201,14 @@ export async function POST(
     attemptUpdates.connection_status = "online";
   }
 
-  if (evaluation.nextStatus) {
-    attemptUpdates.status = evaluation.nextStatus;
-    if (evaluation.nextStatus === "PENDING_SUPERVISOR_APPROVAL") {
+  if (
+    finalEval.nextStatus &&
+    !["PAUSED", "LOCKED", "PENDING_SUPERVISOR_APPROVAL", "SUBMITTED", "TERMINATED"].includes(
+      latestAttemptStatus
+    )
+  ) {
+    attemptUpdates.status = finalEval.nextStatus;
+    if (finalEval.nextStatus === "PENDING_SUPERVISOR_APPROVAL") {
       attemptUpdates.paused_at = new Date().toISOString();
     }
   }
@@ -129,14 +217,15 @@ export async function POST(
     .from("exam_attempts")
     .update(attemptUpdates)
     .eq("id", attempt.id)
+    .not("status", "in", '("SUBMITTED","TERMINATED")')
     .select("status, risk_level, risk_score, violation_count")
-    .single();
+    .maybeSingle();
 
   return NextResponse.json({
     ok: true,
-    attemptStatus: updatedAttempt?.status || attempt.status,
-    riskLevel: updatedAttempt?.risk_level || evaluation.newRiskLevel,
-    violationCount: updatedAttempt?.violation_count || evaluation.newViolationCount,
-    requiresSupervisorApproval: evaluation.requiresSupervisorApproval,
+    attemptStatus: updatedAttempt?.status || latestAttemptStatus,
+    riskLevel: updatedAttempt?.risk_level || finalEval.newRiskLevel,
+    violationCount: updatedAttempt?.violation_count ?? atomicViolationCount,
+    requiresSupervisorApproval: finalEval.requiresSupervisorApproval,
   });
 }

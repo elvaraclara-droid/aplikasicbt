@@ -8,7 +8,9 @@ import {
   ChevronLeft,
   ChevronRight,
   Clock,
+  FileDown,
   Flag,
+  LayoutGrid,
   Loader2,
   Maximize2,
   RefreshCw,
@@ -100,8 +102,11 @@ export default function StudentExamPage() {
   const [school, setSchool] = useState<ExamSchoolHeaderInfo | null>(null);
   const [questions, setQuestions] = useState<StudentExamQuestionDTO[]>([]);
   const [attemptStatus, setAttemptStatus] = useState<AttemptStatus>("NORMAL");
+  const [examPaused, setExamPaused] = useState(false);
 
   const [currentIndex, setCurrentIndex] = useState(0);
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const [mediaLoadErrorIds, setMediaLoadErrorIds] = useState<Record<string, boolean>>({});
   const [answers, setAnswers] = useState<Record<string, StudentSavedAnswerState>>({});
   const [saveStatus, setSaveStatus] = useState<AutosaveStatus>("SAVED");
   const [isOnline, setIsOnline] = useState(true);
@@ -115,6 +120,7 @@ export default function StudentExamPage() {
   const [submittedInfo, setSubmittedInfo] = useState<SubmittedExamInfo | null>(null);
 
   const syncProfile = useMemo(() => getExamSyncProfile(), []);
+  const answersRef = useRef<Record<string, StudentSavedAnswerState>>({});
   const saveTimersRef = useRef<
     Record<
       string,
@@ -124,9 +130,14 @@ export default function StudentExamPage() {
   const dirtyQuestionIdsRef = useRef<Set<string>>(new Set());
   const flushInFlightRef = useRef<Promise<boolean> | null>(null);
   const preDeadlineFlushedRef = useRef(false);
-  const isLocked = ["PAUSED", "LOCKED", "PENDING_SUPERVISOR_APPROVAL"].includes(
-    attemptStatus
-  );
+  const zeroDeadlineTriggeredRef = useRef(false);
+  const lastDeadlineAtRef = useRef<string | null>(null);
+  const isLocked =
+    examPaused ||
+    ["PAUSED", "LOCKED", "PENDING_SUPERVISOR_APPROVAL"].includes(attemptStatus);
+  const isLockedRef = useRef(isLocked);
+  isLockedRef.current = isLocked;
+  const isExamTerminal = attemptStatus === "SUBMITTED" || attemptStatus === "TERMINATED";
 
   const antiCheatConfig = useMemo<Partial<AntiCheatConfig>>(
     () => (exam?.anti_cheat_config || {}) as Partial<AntiCheatConfig>,
@@ -159,11 +170,24 @@ export default function StudentExamPage() {
       setStudent(data.student);
       setSchool(data.school || null);
       setQuestions(data.questions || []);
+      setMediaLoadErrorIds({});
       setAttemptStatus(data.attempt.status);
+      setExamPaused(Boolean(data.examPaused));
+
+      const nextDeadlineAt = (data.attempt.deadline_at as string | null) || null;
+      if (nextDeadlineAt !== lastDeadlineAtRef.current) {
+        lastDeadlineAtRef.current = nextDeadlineAt;
+        preDeadlineFlushedRef.current = false;
+        zeroDeadlineTriggeredRef.current = false;
+      }
       setRemainingSeconds(data.remainingSeconds ?? 0);
 
       if (data.attempt.status === "SUBMITTED") {
-        setSubmittedInfo({ submittedAt: data.attempt.submitted_at });
+        setSubmittedInfo({
+          submittedAt: data.attempt.submitted_at,
+          autoTimeout: Boolean(data.attempt.auto_submitted_by_timeout),
+          result: data.publishedResult || null,
+        });
       }
 
       const map: Record<string, StudentSavedAnswerState> = {};
@@ -189,6 +213,7 @@ export default function StudentExamPage() {
           };
         }
       }
+      answersRef.current = map;
       setAnswers(map);
     } catch {
       setLoadError("Tidak dapat terhubung ke server ujian.");
@@ -200,6 +225,15 @@ export default function StudentExamPage() {
   useEffect(() => {
     loadExamData();
   }, [loadExamData]);
+
+  useEffect(() => {
+    return () => {
+      for (const pending of Object.values(saveTimersRef.current)) {
+        clearTimeout(pending.timer);
+      }
+      saveTimersRef.current = {};
+    };
+  }, []);
 
   const examInProgress =
     !loading &&
@@ -264,11 +298,11 @@ export default function StudentExamPage() {
   // Flush IndexedDB queue in a single batch transaction
   const flushOfflineQueue = useCallback(
     async (options?: { keepalive?: boolean; silent?: boolean }): Promise<boolean> => {
-      if (flushInFlightRef.current) {
+      while (flushInFlightRef.current) {
         await flushInFlightRef.current;
       }
 
-      const runner = (async (): Promise<boolean> => {
+      const runFlush = async (): Promise<boolean> => {
         await drainPendingLocalWrites();
         const items = await getOfflineAnswersForAttempt(attemptId);
         setPendingOfflineCount(items.length);
@@ -295,6 +329,12 @@ export default function StudentExamPage() {
           if (res.status === 401) {
             toast.error("Sesi ujian berakhir atau digantikan perangkat lain.");
             router.push("/login");
+            return false;
+          }
+
+          if (res.status === 409) {
+            setSaveStatus("FAILED");
+            void loadExamData();
             return false;
           }
 
@@ -331,8 +371,9 @@ export default function StudentExamPage() {
           );
           return false;
         }
-      })();
+      };
 
+      const runner = runFlush();
       flushInFlightRef.current = runner;
       try {
         return await runner;
@@ -340,7 +381,7 @@ export default function StudentExamPage() {
         flushInFlightRef.current = null;
       }
     },
-    [attemptId, drainPendingLocalWrites, router]
+    [attemptId, drainPendingLocalWrites, loadExamData, router]
   );
 
   // Network listeners
@@ -452,51 +493,64 @@ export default function StudentExamPage() {
   ]);
 
   // Server-authoritative countdown & jittered periodic heartbeat
+  const sendHeartbeat = useCallback(async () => {
+    if (typeof navigator !== "undefined" && !navigator.onLine) return;
+    try {
+      const res = await fetch(`/api/attempts/${attemptId}`, { method: "POST" });
+      if (res.status === 401) {
+        toast.error("Sesi ujian telah berakhir atau digantikan perangkat lain.");
+        router.push("/login");
+        return;
+      }
+      if (res.ok) {
+        const data = await res.json();
+        const nextDeadlineAt = (data.deadlineAt as string | null) || null;
+        if (nextDeadlineAt && nextDeadlineAt !== lastDeadlineAtRef.current) {
+          lastDeadlineAtRef.current = nextDeadlineAt;
+          preDeadlineFlushedRef.current = false;
+          zeroDeadlineTriggeredRef.current = false;
+        }
+        setRemainingSeconds(data.remainingSeconds ?? 0);
+        setAttemptStatus(data.attemptStatus);
+        setExamPaused(Boolean(data.examPaused));
+        if (data.announcements) setAnnouncements(data.announcements);
+        if (data.autoSubmitted) {
+          setSubmittedInfo({
+            submittedAt: data.serverNow,
+            autoTimeout: true,
+            result: data.result || null,
+          });
+          toast.info("Waktu ujian berakhir. Jawaban telah dikirim otomatis oleh server.");
+        }
+        if (data.sessionRevoked) {
+          toast.error("Sesi ini digantikan login perangkat lain.");
+          router.push("/login");
+        }
+      }
+    } catch {
+      // Ignore transient offline heartbeat
+    }
+  }, [attemptId, router]);
+
   useEffect(() => {
-    if (loading || loadError || attemptStatus === "SUBMITTED" || attemptStatus === "TERMINATED") {
+    if (loading || loadError || isExamTerminal) {
       return;
     }
 
     const tick = setInterval(() => {
-      if (!isLocked) {
+      if (!isLockedRef.current) {
         setRemainingSeconds((prev) => Math.max(0, prev - 1));
       }
     }, 1000);
-
-    const runHeartbeat = async () => {
-      if (typeof navigator !== "undefined" && !navigator.onLine) return;
-      try {
-        const res = await fetch(`/api/attempts/${attemptId}`, { method: "POST" });
-        if (res.status === 401) {
-          toast.error("Sesi ujian telah berakhir atau digantikan perangkat lain.");
-          router.push("/login");
-          return;
-        }
-        if (res.ok) {
-          const data = await res.json();
-          setRemainingSeconds(data.remainingSeconds ?? 0);
-          setAttemptStatus(data.attemptStatus);
-          if (data.announcements) setAnnouncements(data.announcements);
-          if (data.autoSubmitted) {
-            setSubmittedInfo({ submittedAt: data.serverNow, autoTimeout: true });
-            toast.info("Waktu ujian berakhir. Jawaban telah dikirim otomatis oleh server.");
-          }
-          if (data.sessionRevoked) {
-            toast.error("Sesi ini digantikan login perangkat lain.");
-            router.push("/login");
-          }
-        }
-      } catch {
-        // Ignore transient offline heartbeat
-      }
-    };
 
     let heartbeatInterval: ReturnType<typeof setInterval> | null = null;
     const initialJitter = Math.round(
       Math.random() * syncProfile.heartbeatJitterMaxMs
     );
     const startDelayTimer = setTimeout(() => {
-      heartbeatInterval = setInterval(runHeartbeat, syncProfile.heartbeatIntervalMs);
+      heartbeatInterval = setInterval(() => {
+        void sendHeartbeat();
+      }, syncProfile.heartbeatIntervalMs);
     }, initialJitter);
 
     return () => {
@@ -505,14 +559,31 @@ export default function StudentExamPage() {
       if (heartbeatInterval) clearInterval(heartbeatInterval);
     };
   }, [
-    attemptId,
-    attemptStatus,
+    isExamTerminal,
+    loadError,
+    loading,
+    sendHeartbeat,
+    syncProfile.heartbeatIntervalMs,
+    syncProfile.heartbeatJitterMaxMs,
+  ]);
+
+  // Flush final answers and ask server to confirm completion right when local countdown reaches 0
+  useEffect(() => {
+    if (loading || loadError || isLocked || isExamTerminal) return;
+    if (remainingSeconds === 0 && !zeroDeadlineTriggeredRef.current) {
+      zeroDeadlineTriggeredRef.current = true;
+      void flushOfflineQueue({ silent: true }).finally(() => {
+        void sendHeartbeat();
+      });
+    }
+  }, [
+    flushOfflineQueue,
+    isExamTerminal,
     isLocked,
     loadError,
     loading,
-    router,
-    syncProfile.heartbeatIntervalMs,
-    syncProfile.heartbeatJitterMaxMs,
+    remainingSeconds,
+    sendHeartbeat,
   ]);
 
   // Stage answer locally in IndexedDB and sync immediately (per_click) or in batches (hybrid_batch)
@@ -553,11 +624,26 @@ export default function StudentExamPage() {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(queueItem),
         });
+        if (res.status === 401) {
+          toast.error("Sesi ujian berakhir atau digantikan perangkat lain.");
+          router.push("/login");
+          return;
+        }
+        if (res.status === 409) {
+          setSaveStatus("FAILED");
+          void loadExamData();
+          return;
+        }
         if (res.ok) {
-          await removeOfflineAnswer(queueItem.queueKey);
+          const currentQueued = (await getOfflineAnswersForAttempt(attemptId)).find(
+            (entry) => entry.queueKey === queueItem.queueKey
+          );
+          if (!currentQueued || currentQueued.answerVersion <= queueItem.answerVersion) {
+            await removeOfflineAnswer(queueItem.queueKey);
+          }
           const remaining = await getOfflineAnswersForAttempt(attemptId);
           setPendingOfflineCount(remaining.length);
-          setSaveStatus("SAVED");
+          setSaveStatus(remaining.length === 0 ? "SAVED" : "SAVING");
         } else {
           setSaveStatus("FAILED");
         }
@@ -567,7 +653,15 @@ export default function StudentExamPage() {
         setPendingOfflineCount(items.length);
       }
     },
-    [attemptId, flushOfflineQueue, syncProfile.batchMaxDirtyCount, syncProfile.mode, toQueueItem]
+    [
+      attemptId,
+      flushOfflineQueue,
+      loadExamData,
+      router,
+      syncProfile.batchMaxDirtyCount,
+      syncProfile.mode,
+      toQueueItem,
+    ]
   );
 
   function updateAnswerState(
@@ -577,36 +671,36 @@ export default function StudentExamPage() {
   ) {
     if (isLocked || attemptStatus === "SUBMITTED" || attemptStatus === "TERMINATED") return;
 
-    setAnswers((prevMap) => {
-      const existing: StudentSavedAnswerState = prevMap[questionId] || {
-        question_id: questionId,
-        selected_option_id: null,
-        selected_option_ids: [],
-        statement_answers: {},
-        essay_answer: null,
-        is_flagged: false,
-        is_answered: false,
-        answer_version: 0,
-      };
+    const existing: StudentSavedAnswerState = answersRef.current[questionId] || {
+      question_id: questionId,
+      selected_option_id: null,
+      selected_option_ids: [],
+      statement_answers: {},
+      essay_answer: null,
+      is_flagged: false,
+      is_answered: false,
+      answer_version: 0,
+    };
 
-      const nextBase = updater(existing);
-      const nextState: StudentSavedAnswerState = {
-        ...nextBase,
-        answer_version: existing.answer_version + 1,
-      };
+    const nextBase = updater(existing);
+    const nextState: StudentSavedAnswerState = {
+      ...nextBase,
+      answer_version: existing.answer_version + 1,
+    };
 
-      if (saveTimersRef.current[questionId]) {
-        clearTimeout(saveTimersRef.current[questionId].timer);
-      }
-      const timer = setTimeout(() => {
-        delete saveTimersRef.current[questionId];
-        void stageOrPersistAnswer(nextState);
-      }, debounceMs);
+    const nextMap = { ...answersRef.current, [questionId]: nextState };
+    answersRef.current = nextMap;
+    setAnswers(nextMap);
 
-      saveTimersRef.current[questionId] = { timer, state: nextState };
+    if (saveTimersRef.current[questionId]) {
+      clearTimeout(saveTimersRef.current[questionId].timer);
+    }
+    const timer = setTimeout(() => {
+      delete saveTimersRef.current[questionId];
+      void stageOrPersistAnswer(nextState);
+    }, debounceMs);
 
-      return { ...prevMap, [questionId]: nextState };
-    });
+    saveTimersRef.current[questionId] = { timer, state: nextState };
   }
 
   async function handleConfirmSubmit() {
@@ -676,10 +770,15 @@ export default function StudentExamPage() {
         <Card className="w-full max-w-lg">
           <CardContent className="space-y-4 p-8 text-center">
             <CheckCircle2 className="mx-auto h-14 w-14 text-emerald-600" />
-            <h2 className="text-2xl font-bold text-slate-900">Ujian Berhasil Dikirim</h2>
+            <h2 className="text-2xl font-bold text-slate-900">
+              {submittedInfo?.autoTimeout
+                ? "Ujian Ditutup Otomatis (Waktu Habis)"
+                : "Ujian Berhasil Dikirim"}
+            </h2>
             <p className="text-sm text-slate-600">
-              Jawaban Anda pada <strong>{exam?.title}</strong> telah dikunci dan tercatat
-              di server.
+              {submittedInfo?.autoTimeout
+                ? `Batas waktu pada ${exam?.title || "ujian"} telah berakhir dan seluruh jawaban tersimpan Anda telah dikirim otomatis oleh server.`
+                : `Jawaban Anda pada ${exam?.title || "ujian"} telah dikunci dan tercatat di server.`}
             </p>
             {submittedInfo?.result?.is_published && (
               <div className="rounded-xl bg-emerald-50 p-4">
@@ -802,12 +901,22 @@ export default function StudentExamPage() {
               {formatSecondsClock(remainingSeconds)}
             </div>
 
-            {!proctoring.isFullscreen && (
+            {proctoring.supportsFullscreen && !proctoring.isFullscreen && (
               <Button size="sm" variant="outline" onClick={proctoring.enterFullscreen}>
                 <Maximize2 className="h-3.5 w-3.5" />
                 Layar Penuh
               </Button>
             )}
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              className="lg:hidden"
+              onClick={() => setMobileNavOpen(true)}
+            >
+              <LayoutGrid className="h-3.5 w-3.5" />
+              Soal ({answeredCount}/{questions.length})
+            </Button>
           </div>
         </div>
       </header>
@@ -819,12 +928,14 @@ export default function StudentExamPage() {
             <CardContent className="space-y-4 p-8 text-center">
               <Lock className="mx-auto h-12 w-12 text-amber-600" />
               <h2 className="text-xl font-bold text-slate-900">
-                Ujian Dijeda / Menunggu Persetujuan Pengawas
+                {examPaused
+                  ? "Ujian Dijeda Sementara oleh Pengawas"
+                  : "Ujian Dijeda / Menunggu Persetujuan Pengawas"}
               </h2>
               <p className="text-sm text-slate-600">
-                Status saat ini: <strong>{attemptStatus}</strong>. Jawaban Anda aman dan
-                tersimpan di server. Mohon hubungi Pengawas ruangan untuk pemeriksaan dan
-                persetujuan melanjutkan ujian pada attempt yang sama.
+                {examPaused
+                  ? "Ujian sedang dijeda untuk seluruh peserta pada sesi ini. Timer Anda dihentikan sementara dan jawaban tetap aman."
+                  : `Status saat ini: ${attemptStatus}. Jawaban Anda aman dan tersimpan di server. Mohon hubungi Pengawas ruangan untuk pemeriksaan dan persetujuan melanjutkan ujian pada attempt yang sama.`}
               </p>
               <Button variant="outline" onClick={loadExamData} className="w-full">
                 <RefreshCw className="h-4 w-4" />
@@ -879,6 +990,7 @@ export default function StudentExamPage() {
                   <Button
                     type="button"
                     size="sm"
+                    aria-pressed={Boolean(currentAnswer?.is_flagged)}
                     variant={currentAnswer?.is_flagged ? "warning" : "outline"}
                     onClick={() =>
                       updateAnswerState(
@@ -901,19 +1013,59 @@ export default function StudentExamPage() {
                   <div className="space-y-3">
                     {currentQuestion.media.map((m) => (
                       <div key={m.id} className="rounded-lg border border-slate-200 bg-slate-50 p-3">
-                        {m.media_type === "image" && (
-                          // eslint-disable-next-line @next/next/no-img-element
-                          <img
-                            src={m.signed_url}
-                            alt={m.caption || m.file_name}
-                            className="max-h-72 rounded-md object-contain"
-                          />
-                        )}
-                        {m.media_type === "audio" && (
-                          <audio controls src={m.signed_url} className="w-full" />
-                        )}
-                        {m.media_type === "video" && (
-                          <video controls src={m.signed_url} className="max-h-72 w-full rounded-md" />
+                        {mediaLoadErrorIds[m.id] ? (
+                          <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900">
+                            <span>Media gagal dimuat atau tautan kedaluwarsa.</span>
+                            <Button type="button" size="sm" variant="outline" onClick={loadExamData}>
+                              <RefreshCw className="h-3.5 w-3.5" />
+                              Muat Ulang Media
+                            </Button>
+                          </div>
+                        ) : (
+                          <>
+                            {m.media_type === "image" && (
+                              // eslint-disable-next-line @next/next/no-img-element
+                              <img
+                                src={m.signed_url}
+                                alt={m.caption || m.file_name}
+                                className="max-h-72 rounded-md object-contain"
+                                onError={() =>
+                                  setMediaLoadErrorIds((prev) => ({ ...prev, [m.id]: true }))
+                                }
+                              />
+                            )}
+                            {m.media_type === "audio" && (
+                              <audio
+                                controls
+                                src={m.signed_url}
+                                className="w-full"
+                                onError={() =>
+                                  setMediaLoadErrorIds((prev) => ({ ...prev, [m.id]: true }))
+                                }
+                              />
+                            )}
+                            {m.media_type === "video" && (
+                              <video
+                                controls
+                                src={m.signed_url}
+                                className="max-h-72 w-full rounded-md"
+                                onError={() =>
+                                  setMediaLoadErrorIds((prev) => ({ ...prev, [m.id]: true }))
+                                }
+                              />
+                            )}
+                            {m.media_type === "attachment" && (
+                              <a
+                                href={m.signed_url}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="inline-flex items-center gap-2 rounded-lg border border-blue-200 bg-white px-3 py-2 text-xs font-medium text-blue-800 hover:bg-blue-50"
+                              >
+                                <FileDown className="h-4 w-4" />
+                                Unduh Lampiran: {m.file_name}
+                              </a>
+                            )}
+                          </>
                         )}
                         {m.caption && (
                           <p className="mt-1 text-xs text-slate-500">{m.caption}</p>
@@ -928,13 +1080,15 @@ export default function StudentExamPage() {
 
                 {/* Single Choice */}
                 {currentQuestion.question_type === "single_choice" && (
-                  <div className="space-y-2.5">
+                  <div role="radiogroup" aria-label="Pilihan Jawaban" className="space-y-2.5">
                     {currentQuestion.options.map((opt) => {
                       const selected = currentAnswer?.selected_option_id === opt.id;
                       return (
                         <button
                           key={opt.id}
                           type="button"
+                          role="radio"
+                          aria-checked={selected}
                           onClick={() =>
                             updateAnswerState(currentQuestion.question_id, (prev) => ({
                               ...prev,
@@ -968,7 +1122,7 @@ export default function StudentExamPage() {
 
                 {/* MCMA */}
                 {currentQuestion.question_type === "mcma" && (
-                  <div className="space-y-2.5">
+                  <div role="group" aria-label="Pilihan Ganda Kompleks" className="space-y-2.5">
                     <p className="text-xs font-medium text-blue-800">
                       Pilih satu atau lebih jawaban yang benar:
                     </p>
@@ -979,6 +1133,8 @@ export default function StudentExamPage() {
                         <button
                           key={opt.id}
                           type="button"
+                          role="checkbox"
+                          aria-checked={checked}
                           onClick={() =>
                             updateAnswerState(currentQuestion.question_id, (prev) => {
                               const set = new Set(prev.selected_option_ids || []);
@@ -1018,72 +1174,99 @@ export default function StudentExamPage() {
 
                 {/* True / False Multi-Statement */}
                 {currentQuestion.question_type === "true_false" && (
-                  <div className="overflow-hidden rounded-xl border border-slate-200">
-                    <table className="w-full text-sm">
-                      <thead className="bg-slate-50 text-xs text-slate-600 uppercase">
-                        <tr>
-                          <th className="p-3 text-left">Pernyataan</th>
-                          <th className="w-24 p-3 text-center">Benar</th>
-                          <th className="w-24 p-3 text-center">Salah</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-slate-200">
-                        {currentQuestion.statements.map((stmt) => {
-                          const val = currentAnswer?.statement_answers?.[stmt.id];
-                          return (
-                            <tr key={stmt.id} className="bg-white">
-                              <td className="p-3">
-                                <MathRichContent html={stmt.statement_html} className="text-sm" />
-                              </td>
-                              <td className="p-3 text-center">
-                                <Button
-                                  type="button"
-                                  size="sm"
-                                  variant={val === true ? "success" : "outline"}
-                                  onClick={() =>
-                                    updateAnswerState(currentQuestion.question_id, (prev) => {
-                                      const nextMap = {
-                                        ...(prev.statement_answers || {}),
-                                        [stmt.id]: true,
-                                      };
-                                      return {
-                                        ...prev,
-                                        statement_answers: nextMap,
-                                        is_answered: Object.keys(nextMap).length > 0,
-                                      };
-                                    })
-                                  }
-                                >
-                                  Benar
-                                </Button>
-                              </td>
-                              <td className="p-3 text-center">
-                                <Button
-                                  type="button"
-                                  size="sm"
-                                  variant={val === false ? "destructive" : "outline"}
-                                  onClick={() =>
-                                    updateAnswerState(currentQuestion.question_id, (prev) => {
-                                      const nextMap = {
-                                        ...(prev.statement_answers || {}),
-                                        [stmt.id]: false,
-                                      };
-                                      return {
-                                        ...prev,
-                                        statement_answers: nextMap,
-                                        is_answered: Object.keys(nextMap).length > 0,
-                                      };
-                                    })
-                                  }
-                                >
-                                  Salah
-                                </Button>
-                              </td>
-                            </tr>
-                          );
-                        })}
-                      </tbody>
-                    </table>
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between text-xs text-slate-600">
+                      <span>Jawab setiap pernyataan (Benar / Salah):</span>
+                      <span>
+                        {
+                          currentQuestion.statements.filter(
+                            (s) =>
+                              typeof currentAnswer?.statement_answers?.[s.id] ===
+                              "boolean"
+                          ).length
+                        }
+                        /{currentQuestion.statements.length} pernyataan terisi
+                      </span>
+                    </div>
+                    <div className="overflow-x-auto rounded-xl border border-slate-200">
+                      <table className="w-full min-w-[460px] text-sm">
+                        <thead className="bg-slate-50 text-xs text-slate-600 uppercase">
+                          <tr>
+                            <th className="p-3 text-left">Pernyataan</th>
+                            <th className="w-24 p-3 text-center">Benar</th>
+                            <th className="w-24 p-3 text-center">Salah</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-200">
+                          {currentQuestion.statements.map((stmt) => {
+                            const val = currentAnswer?.statement_answers?.[stmt.id];
+                            return (
+                              <tr key={stmt.id} className="bg-white">
+                                <td className="p-3">
+                                  <MathRichContent html={stmt.statement_html} className="text-sm" />
+                                </td>
+                                <td className="p-3 text-center">
+                                  <Button
+                                    type="button"
+                                    size="sm"
+                                    aria-pressed={val === true}
+                                    variant={val === true ? "success" : "outline"}
+                                    onClick={() =>
+                                      updateAnswerState(currentQuestion.question_id, (prev) => {
+                                        const nextMap = {
+                                          ...(prev.statement_answers || {}),
+                                          [stmt.id]: true,
+                                        };
+                                        const allAnswered =
+                                          currentQuestion.statements.length > 0 &&
+                                          currentQuestion.statements.every(
+                                            (s) => typeof nextMap[s.id] === "boolean"
+                                          );
+                                        return {
+                                          ...prev,
+                                          statement_answers: nextMap,
+                                          is_answered: allAnswered,
+                                        };
+                                      })
+                                    }
+                                  >
+                                    Benar
+                                  </Button>
+                                </td>
+                                <td className="p-3 text-center">
+                                  <Button
+                                    type="button"
+                                    size="sm"
+                                    aria-pressed={val === false}
+                                    variant={val === false ? "destructive" : "outline"}
+                                    onClick={() =>
+                                      updateAnswerState(currentQuestion.question_id, (prev) => {
+                                        const nextMap = {
+                                          ...(prev.statement_answers || {}),
+                                          [stmt.id]: false,
+                                        };
+                                        const allAnswered =
+                                          currentQuestion.statements.length > 0 &&
+                                          currentQuestion.statements.every(
+                                            (s) => typeof nextMap[s.id] === "boolean"
+                                          );
+                                        return {
+                                          ...prev,
+                                          statement_answers: nextMap,
+                                          is_answered: allAnswered,
+                                        };
+                                      })
+                                    }
+                                  >
+                                    Salah
+                                  </Button>
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
                   </div>
                 )}
 
@@ -1217,6 +1400,59 @@ export default function StudentExamPage() {
       <footer className="relative z-10 border-t border-slate-200 bg-white/90 px-4 py-2.5 text-center text-[11px] font-medium text-slate-500">
         {APP_AUTHOR_CREDIT}
       </footer>
+
+      {/* Mobile Question Navigation Dialog */}
+      <Dialog open={mobileNavOpen} onOpenChange={setMobileNavOpen}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Navigasi Soal ({answeredCount}/{questions.length})</DialogTitle>
+            <DialogDescription>
+              Pilih nomor soal untuk berpindah dengan cepat.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="grid grid-cols-5 gap-2">
+            {questions.map((q, idx) => {
+              const ans = answers[q.question_id];
+              const isCurrent = idx === currentIndex;
+              const isFlagged = Boolean(ans?.is_flagged);
+              const isAnswered = Boolean(ans?.is_answered);
+              return (
+                <button
+                  key={q.question_id}
+                  type="button"
+                  onClick={() => {
+                    setCurrentIndex(idx);
+                    setMobileNavOpen(false);
+                  }}
+                  className={cn(
+                    "flex h-10 items-center justify-center rounded-lg border text-xs font-bold transition-all cursor-pointer",
+                    isCurrent && "ring-2 ring-blue-700 ring-offset-1",
+                    isFlagged
+                      ? "border-amber-400 bg-amber-100 text-amber-900"
+                      : isAnswered
+                        ? "border-emerald-500 bg-emerald-600 text-white"
+                        : "border-slate-300 bg-white text-slate-700"
+                  )}
+                >
+                  {idx + 1}
+                </button>
+              );
+            })}
+          </div>
+          <Button
+            type="button"
+            variant="success"
+            className="w-full"
+            onClick={() => {
+              setMobileNavOpen(false);
+              setSubmitModalOpen(true);
+            }}
+          >
+            <Send className="h-4 w-4" />
+            Kirim Ujian
+          </Button>
+        </DialogContent>
+      </Dialog>
 
       {/* Submit Confirmation Modal */}
       <Dialog open={submitModalOpen} onOpenChange={setSubmitModalOpen}>

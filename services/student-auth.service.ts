@@ -10,6 +10,8 @@ import {
   recordRateLimitFailure,
 } from "@/lib/security/rate-limiter";
 import { recordAuditLog } from "@/lib/security/audit";
+import { evaluateSecurityRisk } from "@/lib/security/risk-engine";
+import type { AntiCheatConfig, AttemptStatus } from "@/types/database";
 
 export interface StudentLoginValidationResult {
   ok: boolean;
@@ -27,18 +29,78 @@ export interface StudentLoginValidationResult {
   };
 }
 
+interface StudentProfileLookupRow {
+  id: string;
+  school_id: string | null;
+  role: string;
+  username: string;
+  auth_email: string;
+  full_name: string;
+  status: string;
+  is_active: boolean;
+  must_change_password: boolean;
+}
+
 /**
- * Validates all 10 mandatory backend requirements for Student Exam Login:
- * 1. Username valid
- * 2. Password valid (verified via Supabase Auth, never plaintext comparison)
- * 3. Account active
- * 4. Token valid (hashed comparison)
- * 5. Token matches exam & not expired/revoked
- * 6. Token matches session
- * 7. Student enrolled in exam & session
- * 8. Exam schedule allows access
- * 9. No active account restriction
- * 10. No conflicting attempt under exam policy
+ * Resolves student login identifier safely via exact queries (username, NIS, or NISN)
+ * without SQL ILIKE wildcard expansion (`_` / `%`) or PostgREST `.or()` string injection.
+ */
+async function resolveStudentLoginProfile(
+  admin: ReturnType<typeof createSupabaseAdminClient>,
+  rawIdentifier: string
+): Promise<StudentProfileLookupRow | null> {
+  const trimmed = rawIdentifier.trim();
+  if (!trimmed) return null;
+
+  const normalized = trimmed.toLowerCase();
+  const { data: byUsername } = await admin
+    .from("profiles")
+    .select(
+      "id, school_id, role, username, auth_email, full_name, status, is_active, must_change_password"
+    )
+    .eq("username", normalized)
+    .maybeSingle();
+
+  if (byUsername) {
+    return byUsername as StudentProfileLookupRow;
+  }
+
+  // Fallback lookup by exact NIS or NISN (matching login label "Username / NIS / NISN")
+  const { data: byNis } = await admin
+    .from("students")
+    .select("profile_id")
+    .eq("nis", trimmed)
+    .limit(2);
+
+  let matchedProfileId: string | null =
+    byNis && byNis.length === 1 ? byNis[0].profile_id : null;
+
+  if (!matchedProfileId) {
+    const { data: byNisn } = await admin
+      .from("students")
+      .select("profile_id")
+      .eq("nisn", trimmed)
+      .limit(2);
+    if (byNisn && byNisn.length === 1) {
+      matchedProfileId = byNisn[0].profile_id;
+    }
+  }
+
+  if (!matchedProfileId) return null;
+
+  const { data: resolvedProfile } = await admin
+    .from("profiles")
+    .select(
+      "id, school_id, role, username, auth_email, full_name, status, is_active, must_change_password"
+    )
+    .eq("id", matchedProfileId)
+    .maybeSingle();
+
+  return (resolvedProfile as StudentProfileLookupRow | null) ?? null;
+}
+
+/**
+ * Validates all 10 mandatory backend requirements for Student Exam Login.
  */
 export async function authenticateStudentWithExamToken(params: {
   username: string;
@@ -51,20 +113,33 @@ export async function authenticateStudentWithExamToken(params: {
   const env = getServerEnv();
   const normalizedUsername = params.username.trim().toLowerCase();
 
-  // Rate limit by username (never solely by shared school IP!)
+  // Rate limit per account AND coarsely per IP (tolerant enough for school NAT labs)
   const userRateKey = `student_login:user:${normalizedUsername}`;
-  const rateDecision = await checkRateLimit(userRateKey, 5, 15, 15);
-  if (!rateDecision.allowed) {
+  const ipRateKey = params.ipAddress ? `student_login:ip:${params.ipAddress}` : null;
+
+  const [userRateDecision, ipRateDecision] = await Promise.all([
+    checkRateLimit(userRateKey, 5, 15, 15),
+    ipRateKey ? checkRateLimit(ipRateKey, 80, 10, 5) : Promise.resolve({ allowed: true, retryAfterSeconds: 0 }),
+  ]);
+
+  if (!userRateDecision.allowed || !ipRateDecision.allowed) {
+    const retryAfter = Math.max(
+      userRateDecision.retryAfterSeconds,
+      ipRateDecision.retryAfterSeconds
+    );
     return {
       ok: false,
       statusCode: 429,
-      error: `Terlalu banyak percobaan gagal. Coba lagi dalam ${rateDecision.retryAfterSeconds} detik atau hubungi Admin Sekolah.`,
+      error: `Terlalu banyak percobaan gagal. Coba lagi dalam ${retryAfter} detik atau hubungi Admin Sekolah.`,
     };
   }
 
   const tokenValidation = validateTokenFormat(params.token);
   if (!tokenValidation.valid) {
-    await recordRateLimitFailure(userRateKey, 5, 15, 15);
+    await Promise.all([
+      recordRateLimitFailure(userRateKey, 5, 15, 15),
+      ipRateKey ? recordRateLimitFailure(ipRateKey, 80, 10, 5) : Promise.resolve(),
+    ]);
     return {
       ok: false,
       statusCode: 400,
@@ -72,22 +147,21 @@ export async function authenticateStudentWithExamToken(params: {
     };
   }
 
-  // 1. Lookup username -> auth_email on server only
-  const { data: profile } = await admin
-    .from("profiles")
-    .select("id, school_id, role, username, auth_email, full_name, status, is_active, must_change_password")
-    .ilike("username", normalizedUsername)
-    .maybeSingle();
+  // 1. Lookup username / NIS / NISN -> auth_email on server only
+  const profile = await resolveStudentLoginProfile(admin, params.username);
 
   if (!profile || profile.role !== "student") {
-    await recordRateLimitFailure(userRateKey, 5, 15, 15);
-    await recordAuditLog({
-      action: "STUDENT_LOGIN_FAILED_USERNAME",
-      entityType: "profiles",
-      metadata: { username: normalizedUsername },
-      ipAddress: params.ipAddress,
-      userAgent: params.userAgent,
-    });
+    await Promise.all([
+      recordRateLimitFailure(userRateKey, 5, 15, 15),
+      ipRateKey ? recordRateLimitFailure(ipRateKey, 80, 10, 5) : Promise.resolve(),
+      recordAuditLog({
+        action: "STUDENT_LOGIN_FAILED_USERNAME",
+        entityType: "profiles",
+        metadata: { username: normalizedUsername },
+        ipAddress: params.ipAddress,
+        userAgent: params.userAgent,
+      }),
+    ]);
     return {
       ok: false,
       statusCode: 401,
@@ -95,8 +169,9 @@ export async function authenticateStudentWithExamToken(params: {
     };
   }
 
-  // 3 & 9. Check active profile & account restriction
+  // 3 & 9. Check active profile & account restriction before auth call
   if (!profile.is_active || profile.status !== "active") {
+    await recordRateLimitFailure(userRateKey, 5, 15, 15);
     return {
       ok: false,
       statusCode: 403,
@@ -121,7 +196,10 @@ export async function authenticateStudentWithExamToken(params: {
       };
     }
 
-    const nextRate = await recordRateLimitFailure(userRateKey, 5, 15, 15);
+    const [nextRate] = await Promise.all([
+      recordRateLimitFailure(userRateKey, 5, 15, 15),
+      ipRateKey ? recordRateLimitFailure(ipRateKey, 80, 10, 5) : Promise.resolve(),
+    ]);
     await recordAuditLog({
       schoolId: profile.school_id,
       actorId: profile.id,
@@ -171,7 +249,9 @@ export async function authenticateStudentWithExamToken(params: {
   const tokenHash = hashExamToken(tokenValidation.normalized, env.tokenHashPepper);
   const { data: tokenRow } = await admin
     .from("exam_tokens")
-    .select("id, school_id, exam_id, session_id, usage_policy, max_uses, use_count, valid_from, valid_until, status")
+    .select(
+      "id, school_id, exam_id, session_id, usage_policy, max_uses, use_count, valid_from, valid_until, status"
+    )
     .eq("token_hash", tokenHash)
     .eq("school_id", student.school_id)
     .maybeSingle();
@@ -207,19 +287,6 @@ export async function authenticateStudentWithExamToken(params: {
     };
   }
 
-  if (
-    tokenRow.usage_policy === "limited_uses" &&
-    tokenRow.max_uses !== null &&
-    tokenRow.use_count >= tokenRow.max_uses
-  ) {
-    await supabase.auth.signOut();
-    return {
-      ok: false,
-      statusCode: 403,
-      error: "Kuota penggunaan token pada sesi ini telah mencapai batas.",
-    };
-  }
-
   // 7. Validate student enrollment in this exact exam and session
   const { data: enrollment } = await admin
     .from("exam_session_students")
@@ -242,7 +309,9 @@ export async function authenticateStudentWithExamToken(params: {
   const [{ data: exam }, { data: examSession }] = await Promise.all([
     admin
       .from("exams")
-      .select("id, title, status, starts_at, ends_at, max_attempts, face_verification_enabled, anti_cheat_config")
+      .select(
+        "id, title, status, starts_at, ends_at, max_attempts, face_verification_enabled, anti_cheat_config"
+      )
       .eq("id", tokenRow.exam_id)
       .single(),
     admin
@@ -261,7 +330,10 @@ export async function authenticateStudentWithExamToken(params: {
     };
   }
 
-  if (!["scheduled", "active"].includes(exam.status) || !["scheduled", "active"].includes(examSession.status)) {
+  if (
+    !["scheduled", "active"].includes(exam.status) ||
+    !["scheduled", "active"].includes(examSession.status)
+  ) {
     await supabase.auth.signOut();
     return {
       ok: false,
@@ -282,7 +354,7 @@ export async function authenticateStudentWithExamToken(params: {
   // 10. Check existing attempts vs max attempts / multi-session policy
   const { data: attempts } = await admin
     .from("exam_attempts")
-    .select("id, status, attempt_number")
+    .select("id, status, attempt_number, risk_score, violation_count, token_id")
     .eq("exam_id", exam.id)
     .eq("student_id", student.id)
     .order("attempt_number", { ascending: false });
@@ -293,7 +365,11 @@ export async function authenticateStudentWithExamToken(params: {
     (a) => !["SUBMITTED", "TERMINATED"].includes(a.status)
   );
 
-  if (!activeAttempt && (attempts?.length || 0) >= totalAllowedAttempts && !enrollment.retake_allowed) {
+  if (
+    !activeAttempt &&
+    (attempts?.length || 0) >= totalAllowedAttempts &&
+    !enrollment.retake_allowed
+  ) {
     await supabase.auth.signOut();
     return {
       ok: false,
@@ -311,35 +387,109 @@ export async function authenticateStudentWithExamToken(params: {
     };
   }
 
-  // Check multi-session policy for active sessions
-  const antiCheat = (exam.anti_cheat_config || {}) as Record<string, unknown>;
+  // Atomically claim token quota only if this student is not already resuming with this token
+  const alreadyUsingThisToken = activeAttempt?.token_id === tokenRow.id;
+  const { data: claimRows, error: claimErr } = await admin.rpc("claim_exam_token_use", {
+    p_token_id: tokenRow.id,
+    p_increment: !alreadyUsingThisToken,
+  });
+
+  if (!claimErr && Array.isArray(claimRows) && claimRows[0]) {
+    const claim = claimRows[0] as { allowed: boolean; new_use_count: number };
+    if (!claim.allowed) {
+      await supabase.auth.signOut();
+      return {
+        ok: false,
+        statusCode: 403,
+        error: "Kuota penggunaan token pada sesi ini telah mencapai batas.",
+      };
+    }
+  } else {
+    // Graceful fallback before migration 0012 is applied
+    if (
+      tokenRow.usage_policy === "limited_uses" &&
+      tokenRow.max_uses !== null &&
+      tokenRow.use_count >= tokenRow.max_uses
+    ) {
+      await supabase.auth.signOut();
+      return {
+        ok: false,
+        statusCode: 403,
+        error: "Kuota penggunaan token pada sesi ini telah mencapai batas.",
+      };
+    }
+    if (!alreadyUsingThisToken) {
+      await admin
+        .from("exam_tokens")
+        .update({ use_count: tokenRow.use_count + 1 })
+        .eq("id", tokenRow.id);
+    }
+  }
+
+  // Check multi-session policy for active (non-expired) sessions
+  const antiCheat = (exam.anti_cheat_config || {}) as Partial<AntiCheatConfig>;
   const allowMultiSession = Boolean(antiCheat.allow_multiple_sessions);
   const sessionTokenId = crypto.randomUUID();
+  const nowIso = now.toISOString();
 
   if (!allowMultiSession) {
     const { data: existingSessions } = await admin
       .from("user_sessions")
       .select("id")
       .eq("user_id", profile.id)
-      .eq("is_active", true);
+      .eq("is_active", true)
+      .gt("expires_at", nowIso);
 
     if (existingSessions && existingSessions.length > 0 && activeAttempt) {
-      // Log multi-session alert without prematurely auto-failing the student
-      await admin.from("exam_security_events").insert({
-        school_id: student.school_id,
-        exam_id: exam.id,
-        session_id: examSession.id,
-        attempt_id: activeAttempt.id,
-        user_id: profile.id,
-        student_id: student.id,
-        event_type: "MULTI_SESSION_DETECTED",
-        risk_level: "HIGH",
-        risk_points: 4,
-        metadata: {
-          previous_active_sessions: existingSessions.length,
-          new_user_agent: params.userAgent,
-        },
+      const evaluation = evaluateSecurityRisk({
+        currentRiskScore: activeAttempt.risk_score || 0,
+        currentViolationCount: activeAttempt.violation_count || 0,
+        currentStatus: activeAttempt.status as AttemptStatus,
+        eventType: "MULTI_SESSION_DETECTED",
+        config: antiCheat,
       });
+
+      const attemptSessionUpdate: Record<string, unknown> = {
+        risk_score: evaluation.newRiskScore,
+        violation_count: evaluation.newViolationCount,
+        risk_level: evaluation.newRiskLevel,
+        active_session_token_id: sessionTokenId,
+        server_timestamp: nowIso,
+      };
+      if (evaluation.nextStatus) {
+        attemptSessionUpdate.status = evaluation.nextStatus;
+        if (evaluation.nextStatus === "PENDING_SUPERVISOR_APPROVAL") {
+          attemptSessionUpdate.paused_at = nowIso;
+        }
+      }
+
+      await Promise.all([
+        admin.from("exam_security_events").insert({
+          school_id: student.school_id,
+          exam_id: exam.id,
+          session_id: examSession.id,
+          attempt_id: activeAttempt.id,
+          user_id: profile.id,
+          student_id: student.id,
+          event_type: "MULTI_SESSION_DETECTED",
+          risk_level: "HIGH",
+          risk_points: evaluation.eventPoints,
+          occurrence_count: evaluation.newViolationCount,
+          metadata: {
+            previous_active_sessions: existingSessions.length,
+            new_user_agent: params.userAgent,
+          },
+        }),
+        admin
+          .from("exam_attempts")
+          .update(attemptSessionUpdate)
+          .eq("id", activeAttempt.id),
+      ]);
+    } else if (activeAttempt) {
+      await admin
+        .from("exam_attempts")
+        .update({ active_session_token_id: sessionTokenId })
+        .eq("id", activeAttempt.id);
     }
 
     // Revoke previous active sessions cleanly so only current session stays valid
@@ -347,14 +497,14 @@ export async function authenticateStudentWithExamToken(params: {
       .from("user_sessions")
       .update({
         is_active: false,
-        revoked_at: now.toISOString(),
+        revoked_at: nowIso,
         revoke_reason: "Digantikan login perangkat baru",
       })
       .eq("user_id", profile.id)
       .eq("is_active", true);
   }
 
-  await admin.from("user_sessions").insert({
+  const { error: sessInsertErr } = await admin.from("user_sessions").insert({
     school_id: student.school_id,
     user_id: profile.id,
     session_token_id: sessionTokenId,
@@ -364,17 +514,21 @@ export async function authenticateStudentWithExamToken(params: {
     expires_at: new Date(now.getTime() + 8 * 60 * 60 * 1000).toISOString(),
   });
 
-  // Update token use count & profile last_login
+  if (sessInsertErr) {
+    await supabase.auth.signOut();
+    return {
+      ok: false,
+      statusCode: 500,
+      error: "Gagal mencatat sesi login siswa. Mohon coba kembali.",
+    };
+  }
+
   await Promise.all([
     clearRateLimit(userRateKey),
     clearRateLimit(tokenRateKey),
     admin
-      .from("exam_tokens")
-      .update({ use_count: tokenRow.use_count + 1 })
-      .eq("id", tokenRow.id),
-    admin
       .from("profiles")
-      .update({ last_login_at: now.toISOString() })
+      .update({ last_login_at: nowIso })
       .eq("id", profile.id),
     recordAuditLog({
       schoolId: student.school_id,

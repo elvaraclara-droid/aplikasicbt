@@ -40,6 +40,13 @@ Deno.serve(async (req) => {
       .eq("profile_id", user.id)
       .single();
 
+    if (!student) {
+      return new Response(JSON.stringify({ error: "Profil siswa tidak ditemukan" }), {
+        status: 403,
+        headers: { ...corsHeaders, "Content-Type": "application/json" },
+      });
+    }
+
     const { data: attempt } = await admin
       .from("exam_attempts")
       .select("id, school_id, exam_id, session_id, student_id, status, deadline_at")
@@ -50,6 +57,37 @@ Deno.serve(async (req) => {
     if (!attempt || ["SUBMITTED", "TERMINATED", "PAUSED", "LOCKED", "PENDING_SUPERVISOR_APPROVAL"].includes(attempt.status)) {
       return new Response(JSON.stringify({ error: "Attempt tidak aktif untuk penyimpanan jawaban" }), {
         status: 409,
+        headers: { ...corsHeaders, "Content-Type": "application/json" },
+      });
+    }
+
+    if (attempt.deadline_at && Date.now() > new Date(attempt.deadline_at).getTime() + 10000) {
+      return new Response(JSON.stringify({ error: "Batas waktu ujian telah habis" }), {
+        status: 409,
+        headers: { ...corsHeaders, "Content-Type": "application/json" },
+      });
+    }
+
+    const [{ data: exam }, { data: examQuestion }] = await Promise.all([
+      admin.from("exams").select("status").eq("id", attempt.exam_id).maybeSingle(),
+      admin
+        .from("exam_questions")
+        .select("id")
+        .eq("exam_id", attempt.exam_id)
+        .eq("question_id", body.question_id)
+        .maybeSingle(),
+    ]);
+
+    if (!exam || exam.status === "paused" || !["published", "active"].includes(exam.status)) {
+      return new Response(JSON.stringify({ error: "Ujian tidak aktif atau sedang dijeda" }), {
+        status: 409,
+        headers: { ...corsHeaders, "Content-Type": "application/json" },
+      });
+    }
+
+    if (!examQuestion) {
+      return new Response(JSON.stringify({ error: "Soal tidak valid untuk ujian ini" }), {
+        status: 400,
         headers: { ...corsHeaders, "Content-Type": "application/json" },
       });
     }

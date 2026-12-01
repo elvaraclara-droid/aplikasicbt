@@ -6,8 +6,15 @@ import { toast } from "sonner";
 import { BarChart3, Copy, Download, KeyRound, Loader2, Printer, Shield, Ban, Eye, Clock, RefreshCw } from "lucide-react";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
-import { Input, Label, SelectNative } from "@/components/ui/input";
+import { Input, Label, SelectNative, Textarea } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import { DeleteExamButton } from "@/components/exams/delete-exam-button";
 import { formatDateTimeID, toLocalDateTimeInputValue } from "@/lib/utils";
 import type {
@@ -40,6 +47,9 @@ export default function AdminExamsAndTokensPage() {
   );
   const [generatedTokenOnce, setGeneratedTokenOnce] = useState<string | null>(null);
   const [updatingSchedule, setUpdatingSchedule] = useState(false);
+  const [cancelDialogOpen, setCancelDialogOpen] = useState(false);
+  const [cancelReason, setCancelReason] = useState("");
+  const [cancellingExam, setCancellingExam] = useState(false);
 
   const loadExamsAndLogs = useCallback(async () => {
     try {
@@ -47,17 +57,26 @@ export default function AdminExamsAndTokensPage() {
         fetch("/api/exams"),
         fetch("/api/admin/audit-logs"),
       ]);
-      const [eData, lData] = await Promise.all([eRes.json(), lRes.json()]);
+      const [eData, lData] = await Promise.all([
+        eRes.json().catch(() => ({})),
+        lRes.json().catch(() => ({})),
+      ]);
+      if (!eRes.ok) {
+        toast.error(eData.error || "Gagal memuat daftar ujian");
+        return;
+      }
       const list = eData.exams || [];
       setExams(list);
       setAuditLogs(lData.auditLogs || []);
-      if (!selectedExamId && list.length > 0) {
-        setSelectedExamId(list[0].id);
+      if (list.length > 0) {
+        setSelectedExamId((prev) => prev || list[0].id);
       }
+    } catch {
+      toast.error("Koneksi gagal saat memuat daftar ujian.");
     } finally {
       setLoading(false);
     }
-  }, [selectedExamId]);
+  }, []);
 
   const loadSelectedExam = useCallback(async (examId: string) => {
     if (!examId) return;
@@ -145,22 +164,47 @@ export default function AdminExamsAndTokensPage() {
     }
   }
 
-  async function handleUpdateExamStatus(status: string) {
-    const body: { status: string; cancellation_reason?: string } = { status };
-    if (status === "cancelled") {
-      const reason = window.prompt("Masukkan alasan pembatalan ujian:");
-      if (!reason) return;
-      body.cancellation_reason = reason;
+  async function handleUpdateExamStatus(status: string, reasonOverride?: string) {
+    if (status === "cancelled" && !reasonOverride) {
+      setCancelReason("");
+      setCancelDialogOpen(true);
+      return;
     }
-    const res = await fetch(`/api/exams/${selectedExamId}`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-    });
-    if (res.ok) {
+    const body: { status: string; cancellation_reason?: string } = { status };
+    if (reasonOverride) {
+      body.cancellation_reason = reasonOverride;
+    }
+    try {
+      const res = await fetch(`/api/exams/${selectedExamId}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        toast.error(data.error || "Gagal mengubah status ujian.");
+        return;
+      }
       toast.success(`Status ujian diubah ke ${status}.`);
-      loadSelectedExam(selectedExamId);
-      loadExamsAndLogs();
+      setCancelDialogOpen(false);
+      await loadSelectedExam(selectedExamId);
+      await loadExamsAndLogs();
+    } catch {
+      toast.error("Koneksi bermasalah saat mengubah status ujian.");
+    }
+  }
+
+  async function handleConfirmCancelExam(e: React.FormEvent) {
+    e.preventDefault();
+    if (!cancelReason.trim() || cancelReason.trim().length < 3) {
+      toast.error("Masukkan alasan pembatalan minimal 3 karakter.");
+      return;
+    }
+    setCancellingExam(true);
+    try {
+      await handleUpdateExamStatus("cancelled", cancelReason.trim());
+    } finally {
+      setCancellingExam(false);
     }
   }
 
@@ -523,6 +567,48 @@ export default function AdminExamsAndTokensPage() {
           </div>
         </CardContent>
       </Card>
+
+      <Dialog
+        open={cancelDialogOpen}
+        onOpenChange={(open) => {
+          if (!open && !cancellingExam) setCancelDialogOpen(false);
+        }}
+      >
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Batalkan Ujian</DialogTitle>
+            <DialogDescription>
+              Tuliskan alasan pembatalan ujian ini untuk dicatat pada audit log sekolah.
+            </DialogDescription>
+          </DialogHeader>
+          <form onSubmit={handleConfirmCancelExam} className="space-y-4">
+            <div className="space-y-1.5">
+              <Label htmlFor="adminCancelExamReason">Alasan Pembatalan</Label>
+              <Textarea
+                id="adminCancelExamReason"
+                required
+                minLength={3}
+                placeholder="Contoh: Jadwal ujian digeser ke minggu depan."
+                value={cancelReason}
+                onChange={(e) => setCancelReason(e.target.value)}
+              />
+            </div>
+            <div className="flex justify-end gap-2">
+              <Button
+                type="button"
+                variant="outline"
+                disabled={cancellingExam}
+                onClick={() => setCancelDialogOpen(false)}
+              >
+                Tutup
+              </Button>
+              <Button type="submit" variant="destructive" disabled={cancellingExam}>
+                {cancellingExam ? "Membatalkan..." : "Konfirmasi Batalkan Ujian"}
+              </Button>
+            </div>
+          </form>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

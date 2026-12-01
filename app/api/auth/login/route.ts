@@ -18,6 +18,48 @@ const staffLoginSchema = z.object({
   password: z.string().min(6).max(128),
 });
 
+interface StaffProfileLookupRow {
+  id: string;
+  school_id: string | null;
+  role: string;
+  username: string;
+  auth_email: string;
+  full_name: string;
+  status: string;
+  is_active: boolean;
+  must_change_password: boolean;
+}
+
+async function resolveStaffProfile(
+  admin: ReturnType<typeof createSupabaseAdminClient>,
+  identifier: string
+): Promise<StaffProfileLookupRow | null> {
+  const { data: byUsername } = await admin
+    .from("profiles")
+    .select(
+      "id, school_id, role, username, auth_email, full_name, status, is_active, must_change_password"
+    )
+    .eq("username", identifier)
+    .maybeSingle();
+
+  if (byUsername) return byUsername as StaffProfileLookupRow;
+
+  if (identifier.includes("@")) {
+    const { data: byEmail } = await admin
+      .from("profiles")
+      .select(
+        "id, school_id, role, username, auth_email, full_name, status, is_active, must_change_password"
+      )
+      .eq("display_email", identifier)
+      .limit(2);
+    if (byEmail && byEmail.length === 1) {
+      return byEmail[0] as StaffProfileLookupRow;
+    }
+  }
+
+  return null;
+}
+
 export async function POST(request: NextRequest) {
   if (!isSupabaseAdminConfigured()) {
     return NextResponse.json(
@@ -43,25 +85,30 @@ export async function POST(request: NextRequest) {
   const userAgent = request.headers.get("user-agent") || null;
 
   const rateKey = `staff_login:${identifier}`;
-  const rateCheck = await checkRateLimit(rateKey, 5, 15, 15);
-  if (!rateCheck.allowed) {
+  const ipRateKey = ipAddress ? `staff_login:ip:${ipAddress}` : null;
+  const [rateCheck, ipCheck] = await Promise.all([
+    checkRateLimit(rateKey, 5, 15, 15),
+    ipRateKey ? checkRateLimit(ipRateKey, 40, 10, 10) : Promise.resolve({ allowed: true, retryAfterSeconds: 0 }),
+  ]);
+
+  if (!rateCheck.allowed || !ipCheck.allowed) {
+    const retryAfter = Math.max(rateCheck.retryAfterSeconds, ipCheck.retryAfterSeconds);
     return NextResponse.json(
       {
-        error: `Terlalu banyak percobaan gagal. Coba lagi dalam ${rateCheck.retryAfterSeconds} detik.`,
+        error: `Terlalu banyak percobaan gagal. Coba lagi dalam ${retryAfter} detik.`,
       },
       { status: 429 }
     );
   }
 
   const admin = createSupabaseAdminClient();
-  const { data: profile } = await admin
-    .from("profiles")
-    .select("id, school_id, role, username, auth_email, full_name, status, is_active, must_change_password")
-    .or(`username.ilike.${identifier},display_email.ilike.${identifier}`)
-    .maybeSingle();
+  const profile = await resolveStaffProfile(admin, identifier);
 
   if (!profile) {
-    await recordRateLimitFailure(rateKey, 5, 15, 15);
+    await Promise.all([
+      recordRateLimitFailure(rateKey, 5, 15, 15),
+      ipRateKey ? recordRateLimitFailure(ipRateKey, 40, 10, 10) : Promise.resolve(),
+    ]);
     return NextResponse.json(
       { error: "Username/email atau password salah." },
       { status: 401 }
@@ -69,6 +116,7 @@ export async function POST(request: NextRequest) {
   }
 
   if (profile.role === "student") {
+    await recordRateLimitFailure(rateKey, 5, 15, 15);
     return NextResponse.json(
       {
         error:
@@ -79,6 +127,7 @@ export async function POST(request: NextRequest) {
   }
 
   if (!profile.is_active || profile.status !== "active") {
+    await recordRateLimitFailure(rateKey, 5, 15, 15);
     return NextResponse.json(
       { error: "Akun Anda dinonaktifkan. Hubungi Administrator." },
       { status: 403 }
@@ -102,7 +151,10 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    await recordRateLimitFailure(rateKey, 5, 15, 15);
+    await Promise.all([
+      recordRateLimitFailure(rateKey, 5, 15, 15),
+      ipRateKey ? recordRateLimitFailure(ipRateKey, 40, 10, 10) : Promise.resolve(),
+    ]);
     await recordAuditLog({
       schoolId: profile.school_id,
       actorId: profile.id,
@@ -123,7 +175,7 @@ export async function POST(request: NextRequest) {
   const now = new Date();
   const sessionTokenId = crypto.randomUUID();
 
-  await Promise.all([
+  const [{ error: sessErr }] = await Promise.all([
     admin.from("user_sessions").insert({
       school_id: profile.school_id,
       user_id: profile.id,
@@ -148,6 +200,14 @@ export async function POST(request: NextRequest) {
       userAgent,
     }),
   ]);
+
+  if (sessErr) {
+    await supabase.auth.signOut();
+    return NextResponse.json(
+      { error: "Gagal mencatat sesi login portal. Coba lagi." },
+      { status: 500 }
+    );
+  }
 
   const response = NextResponse.json({
     ok: true,

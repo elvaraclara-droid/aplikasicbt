@@ -28,13 +28,15 @@ export default function StudentChangePasswordPage() {
           revokeOtherSessions: true,
         }),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         toast.error(data.error || "Gagal mengganti password");
         return;
       }
       toast.success("Password diperbarui. Silakan lanjut ke portal ujian.");
       router.push("/student");
+    } catch {
+      toast.error("Gagal menghubungi server. Coba lagi.");
     } finally {
       setLoading(false);
     }

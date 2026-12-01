@@ -64,4 +64,31 @@ describe("Anti-Cheating Risk Evaluation Policy", () => {
     expect(pause.requiresSupervisorApproval).toBe(true);
     expect(pause.newRiskLevel).toBe("CRITICAL");
   });
+
+  it("uses violationsSinceLastResume after RESUMED so student is not immediately re-locked on the first post-resume violation", () => {
+    const firstPostResume = evaluateSecurityRisk({
+      currentRiskScore: 15,
+      currentViolationCount: 7,
+      violationsSinceLastResume: 0,
+      currentStatus: "RESUMED",
+      eventType: "TAB_SWITCH",
+      config: defaultConfig,
+    });
+    expect(firstPostResume.newViolationCount).toBe(8);
+    expect(firstPostResume.effectiveViolationCount).toBe(1);
+    expect(firstPostResume.requiresSupervisorApproval).toBe(false);
+    expect(firstPostResume.nextStatus).toBeNull();
+
+    const relockAfterThreshold = evaluateSecurityRisk({
+      currentRiskScore: 22,
+      currentViolationCount: 12,
+      violationsSinceLastResume: 5,
+      currentStatus: "RESUMED",
+      eventType: "TAB_SWITCH",
+      config: defaultConfig,
+    });
+    expect(relockAfterThreshold.effectiveViolationCount).toBe(6);
+    expect(relockAfterThreshold.nextStatus).toBe("PENDING_SUPERVISOR_APPROVAL");
+    expect(relockAfterThreshold.requiresSupervisorApproval).toBe(true);
+  });
 });

@@ -13,7 +13,10 @@ export async function GET() {
     .order("server_timestamp", { ascending: false })
     .limit(150);
 
-  if (auth.ctx.profile.role === "school_admin" && auth.ctx.profile.school_id) {
+  if (auth.ctx.profile.role === "school_admin") {
+    if (!auth.ctx.profile.school_id) {
+      return NextResponse.json({ error: "Admin harus terikat ke sekolah" }, { status: 400 });
+    }
     query = query
       .eq("school_id", auth.ctx.profile.school_id)
       .or("actor_role.is.null,actor_role.neq.super_admin");

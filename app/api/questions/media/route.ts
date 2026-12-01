@@ -1,7 +1,13 @@
 import { NextResponse, type NextRequest } from "next/server";
+import { z } from "zod";
 import crypto from "crypto";
 import { requireRoleApi } from "@/lib/auth/session";
+import {
+  canTeacherAccessSubject,
+  isSameSchoolOrSuperAdmin,
+} from "@/lib/auth/tenant-scope";
 import { createSupabaseAdminClient } from "@/lib/supabase/admin";
+import { verifyMediaMagicBytes } from "@/lib/questions/validation";
 
 const ALLOWED_MEDIA_RULES: Record<
   string,
@@ -33,14 +39,11 @@ const ALLOWED_MEDIA_RULES: Record<
   },
 };
 
+const uuidSchema = z.string().uuid();
+
 export async function POST(request: NextRequest) {
   const auth = await requireRoleApi(["teacher", "school_admin", "super_admin"]);
   if (!auth.ok) return auth.response;
-
-  const schoolId = auth.ctx.profile.school_id;
-  if (!schoolId) {
-    return NextResponse.json({ error: "school_id diperlukan" }, { status: 400 });
-  }
 
   const formData = await request.formData().catch(() => null);
   const file = formData?.get("file") as File | null;
@@ -48,8 +51,11 @@ export async function POST(request: NextRequest) {
   const mediaType = (formData?.get("mediaType") as string | null) || "image";
   const caption = (formData?.get("caption") as string | null) || null;
 
-  if (!file || !questionId) {
-    return NextResponse.json({ error: "File dan questionId wajib diisi" }, { status: 400 });
+  if (!file || !questionId || !uuidSchema.safeParse(questionId).success) {
+    return NextResponse.json(
+      { error: "File dan questionId UUID yang valid wajib diisi." },
+      { status: 400 }
+    );
   }
 
   const rule = ALLOWED_MEDIA_RULES[mediaType];
@@ -67,14 +73,48 @@ export async function POST(request: NextRequest) {
 
   if (file.size <= 0 || file.size > rule.maxBytes) {
     return NextResponse.json(
-      { error: `Ukuran file melebihi batas maksimal ${Math.round(rule.maxBytes / 1024 / 1024)} MB` },
+      {
+        error: `Ukuran file melebihi batas maksimal ${Math.round(rule.maxBytes / 1024 / 1024)} MB`,
+      },
       { status: 400 }
     );
   }
 
   const admin = createSupabaseAdminClient();
-  const storagePath = `${schoolId}/${questionId}/${crypto.randomUUID()}.${ext}`;
+  const { data: question } = await admin
+    .from("questions")
+    .select("id, school_id, subject_id, created_by")
+    .eq("id", questionId)
+    .maybeSingle();
+
+  if (!question) {
+    return NextResponse.json({ error: "Soal tidak ditemukan" }, { status: 404 });
+  }
+
+  if (!isSameSchoolOrSuperAdmin(auth.ctx, question.school_id)) {
+    return NextResponse.json({ error: "Akses ditolak lintas sekolah" }, { status: 403 });
+  }
+
+  if (
+    auth.ctx.profile.role === "teacher" &&
+    question.created_by !== auth.ctx.userId &&
+    !(await canTeacherAccessSubject(admin, auth.ctx, question.school_id, question.subject_id))
+  ) {
+    return NextResponse.json(
+      { error: "Anda tidak memiliki kewenangan mengubah media soal ini." },
+      { status: 403 }
+    );
+  }
+
   const buffer = Buffer.from(await file.arrayBuffer());
+  if (!verifyMediaMagicBytes(buffer, mediaType)) {
+    return NextResponse.json(
+      { error: "Isi file tidak cocok dengan tipe media yang diklaim." },
+      { status: 400 }
+    );
+  }
+
+  const storagePath = `${question.school_id}/${question.id}/${crypto.randomUUID()}.${ext}`;
 
   const { error: uploadErr } = await admin.storage
     .from(rule.bucket)
@@ -90,8 +130,8 @@ export async function POST(request: NextRequest) {
   const { data: mediaRecord, error: dbErr } = await admin
     .from("question_media")
     .insert({
-      school_id: schoolId,
-      question_id: questionId,
+      school_id: question.school_id,
+      question_id: question.id,
       media_type: mediaType,
       bucket_name: rule.bucket,
       storage_path: storagePath,
@@ -105,6 +145,8 @@ export async function POST(request: NextRequest) {
     .single();
 
   if (dbErr) {
+    // Clean up orphaned storage upload on DB insert failure
+    await admin.storage.from(rule.bucket).remove([storagePath]).catch(() => null);
     return NextResponse.json({ error: dbErr.message }, { status: 400 });
   }
 

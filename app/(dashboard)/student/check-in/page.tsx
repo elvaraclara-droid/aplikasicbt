@@ -40,8 +40,19 @@ function StudentCheckInContent() {
 
   useEffect(() => {
     fetch("/api/exams")
-      .then((r) => r.json())
+      .then(async (r) => {
+        const data = await r.json().catch(() => ({}));
+        if (!r.ok) {
+          throw new Error(data.error || "Gagal memuat data ujian");
+        }
+        return data;
+      })
       .then((data) => {
+        if (data.mustChangePassword) {
+          toast.info("Ganti password sementara terlebih dahulu.");
+          router.replace("/student/change-password");
+          return;
+        }
         const list: StudentEnrollmentView[] = data.enrollments || [];
         const attemptList: StudentAttemptView[] = data.attempts || [];
         setEnrollments(list);
@@ -81,12 +92,21 @@ function StudentCheckInContent() {
           setSelectedSessionId(list[0].session_id);
         }
       })
+      .catch((err) => {
+        toast.error(err instanceof Error ? err.message : "Gagal memuat data check-in");
+      })
       .finally(() => setLoading(false));
 
     return () => {
       stopCameraStream();
     };
   }, [examIdParam, router]);
+
+  useEffect(() => {
+    if (cameraActive && videoRef.current && streamRef.current) {
+      videoRef.current.srcObject = streamRef.current;
+    }
+  }, [cameraActive]);
 
   function stopCameraStream() {
     if (streamRef.current) {
@@ -216,6 +236,10 @@ function StudentCheckInContent() {
 
   async function submitFaceCheck(proceedFallback = false) {
     if (!attemptId) return;
+    if (!consentAccepted) {
+      toast.error("Setujui pemberitahuan privasi terlebih dahulu.");
+      return;
+    }
     setSubmitting(true);
     try {
       const res = await fetch(`/api/attempts/${attemptId}/face-verify`, {
@@ -230,14 +254,24 @@ function StudentCheckInContent() {
           proceedWithSupervisorFallback: proceedFallback,
         }),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        toast.error(data.error || "Gagal memproses verifikasi wajah.");
+        return;
+      }
       setFaceMessage(data.note || null);
       if (data.canEnterExam) {
-        toast.success("Verifikasi tercatat. Memasuki ruang ujian...");
+        toast.success(
+          proceedFallback
+            ? "Pengajuan verifikasi manual tercatat. Memasuki ruang ujian..."
+            : "Verifikasi tercatat. Memasuki ruang ujian..."
+        );
         router.replace(`/exam/${attemptId}`);
       } else {
         toast.warning(data.note || "Silakan ulangi foto atau ajukan verifikasi Pengawas.");
       }
+    } catch {
+      toast.error("Koneksi bermasalah saat mengirim verifikasi wajah.");
     } finally {
       setSubmitting(false);
     }
@@ -370,7 +404,7 @@ function StudentCheckInContent() {
 
               <div className="overflow-hidden rounded-xl border border-slate-200 bg-slate-950 text-center">
                 {cameraActive ? (
-                  <video ref={videoRef} autoPlay playsInline className="mx-auto max-h-64" />
+                  <video ref={videoRef} autoPlay playsInline muted className="mx-auto max-h-64" />
                 ) : capturedPhoto ? (
                   // eslint-disable-next-line @next/next/no-img-element
                   <img src={capturedPhoto} alt="Pratinjau foto" className="mx-auto max-h-64" />
@@ -408,7 +442,7 @@ function StudentCheckInContent() {
                   type="button"
                   variant="ghost"
                   disabled={submitting}
-                  onClick={() => router.replace(`/exam/${attemptId}`)}
+                  onClick={() => submitFaceCheck(true)}
                 >
                   Ajukan Verifikasi Manual Pengawas
                 </Button>

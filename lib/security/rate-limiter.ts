@@ -108,12 +108,10 @@ export async function recordRateLimitFailure(
       firstFailedAt = existing.firstFailedAt;
     }
 
-    // Progressive cooldown: scales gently up to lockoutMinutes
     let lockedUntilMs: number | null = null;
     if (nextCount >= maxFailures) {
       lockedUntilMs = nowMs + lockoutMinutes * 60 * 1000;
     } else if (nextCount >= 3) {
-      // Gradual backoff: 10s, 30s
       lockedUntilMs = nowMs + (nextCount === 3 ? 10 : 30) * 1000;
     }
 
@@ -132,6 +130,32 @@ export async function recordRateLimitFailure(
   }
 
   const admin = createSupabaseAdminClient();
+  // Prefer atomic SQL RPC added in migration 0012; gracefully fall back if not yet migrated
+  const { data: rpcRows, error: rpcErr } = await admin.rpc(
+    "increment_rate_limit_failure",
+    {
+      p_rate_key: rateKey,
+      p_max_failures: maxFailures,
+      p_window_minutes: windowMinutes,
+      p_lockout_minutes: lockoutMinutes,
+    }
+  );
+
+  if (!rpcErr && Array.isArray(rpcRows) && rpcRows[0]) {
+    const row = rpcRows[0] as {
+      allowed: boolean;
+      remaining_attempts: number;
+      locked_until: string | null;
+      retry_after_seconds: number;
+    };
+    return {
+      allowed: row.allowed,
+      remainingAttempts: row.remaining_attempts,
+      lockedUntil: row.locked_until,
+      retryAfterSeconds: row.retry_after_seconds,
+    };
+  }
+
   const { data: existing } = await admin
     .from("auth_rate_limits")
     .select("failure_count, first_failed_at")

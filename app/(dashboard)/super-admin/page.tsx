@@ -40,6 +40,7 @@ export default function SuperAdminDashboardPage() {
   // Backup log form
   const [backupScope, setBackupScope] = useState("database");
   const [backupNotes, setBackupNotes] = useState("");
+  const [purgingFaces, setPurgingFaces] = useState(false);
 
   const loadAll = useCallback(async () => {
     try {
@@ -49,22 +50,51 @@ export default function SuperAdminDashboardPage() {
         fetch("/api/super-admin/settings"),
       ]);
       const [sData, aData, gData] = await Promise.all([
-        schoolsRes.json(),
-        adminsRes.json(),
-        settingsRes.json(),
+        schoolsRes.json().catch(() => ({})),
+        adminsRes.json().catch(() => ({})),
+        settingsRes.json().catch(() => ({})),
       ]);
-      setSchools(sData.schools || []);
+      if (!schoolsRes.ok || !adminsRes.ok || !settingsRes.ok) {
+        toast.error(
+          sData.error || aData.error || gData.error || "Gagal memuat panel Super Admin"
+        );
+        return;
+      }
+      const schoolList: SchoolSummaryRow[] = sData.schools || [];
+      setSchools(schoolList);
       setStats(sData.stats || {});
       setSchoolAdmins(aData.schoolAdmins || []);
       setAuditLogs(gData.auditLogs || []);
       setBackupRecords(gData.backupRecords || []);
-      if (!adminSchoolId && sData.schools?.length) {
-        setAdminSchoolId(sData.schools[0].id);
+      if (schoolList.length > 0) {
+        setAdminSchoolId((prev) => prev || schoolList[0].id);
       }
+    } catch {
+      toast.error("Koneksi gagal saat memuat data Super Admin.");
     } finally {
       setLoading(false);
     }
-  }, [adminSchoolId]);
+  }, []);
+
+  async function handlePurgeExpiredFaces() {
+    setPurgingFaces(true);
+    try {
+      const res = await fetch("/api/cron/cleanup-face", { method: "POST" });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        toast.error(data.error || "Gagal menjalankan pembersihan snapshot wajah");
+        return;
+      }
+      toast.success(
+        `Pembersihan selesai: ${data.storageObjectsDeleted ?? 0} file & ${data.dbRecordsScrubbed ?? 0} catatan kadaluarsa dibersihkan.`
+      );
+      await loadAll();
+    } catch {
+      toast.error("Koneksi gagal saat membersihkan snapshot wajah.");
+    } finally {
+      setPurgingFaces(false);
+    }
+  }
 
   useEffect(() => {
     loadAll();
@@ -409,6 +439,21 @@ export default function SuperAdminDashboardPage() {
               />
               <Button type="submit">Catat</Button>
             </form>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs">
+              <span className="text-slate-600">
+                Retensi Biometrik: hapus snapshot &amp; metadata kadaluarsa.
+              </span>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                disabled={purgingFaces}
+                onClick={handlePurgeExpiredFaces}
+              >
+                {purgingFaces ? "Membersihkan..." : "Bersihkan Snapshot Kadaluarsa"}
+              </Button>
+            </div>
 
             <div className="max-h-56 space-y-2 overflow-y-auto">
               {backupRecords.map((b) => (

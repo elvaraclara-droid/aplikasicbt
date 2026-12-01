@@ -29,6 +29,7 @@ export async function startOrResumeExamAttempt(params: {
 }) {
   const admin = createSupabaseAdminClient();
   const now = new Date();
+  const nowIso = now.toISOString();
 
   const { data: student } = await admin
     .from("students")
@@ -67,7 +68,7 @@ export async function startOrResumeExamAttempt(params: {
     throw new Error("Siswa tidak terdaftar pada ujian dan sesi tersebut.");
   }
 
-  // Check if there is an existing non-terminal attempt -> ALWAYS resume same attempt_id!
+  // Load existing attempts for this exam
   const { data: existingAttempts } = await admin
     .from("exam_attempts")
     .select("*")
@@ -80,28 +81,36 @@ export async function startOrResumeExamAttempt(params: {
   );
 
   if (openAttempt) {
-    // Check optional face verification gate if required and not yet verified
+    if (exam.status === "cancelled" || exam.status === "completed" || exam.status === "archived") {
+      throw new Error("Ujian telah selesai atau dibatalkan.");
+    }
+
     if (
       exam.face_verification_enabled &&
-      !["verified", "manual_approved"].includes(openAttempt.face_verification_status)
+      !["verified", "manual_approved", "manual_pending"].includes(
+        openAttempt.face_verification_status
+      )
     ) {
       return {
         attempt: openAttempt,
         requiresFaceVerification: true,
-        serverNow: now.toISOString(),
+        serverNow: nowIso,
       };
     }
 
-    // If paused/locked/pending approval, return as-is so student waits for supervisor approval!
-    if (["PAUSED", "LOCKED", "PENDING_SUPERVISOR_APPROVAL"].includes(openAttempt.status)) {
+    if (
+      exam.status === "paused" ||
+      session.status === "paused" ||
+      ["PAUSED", "LOCKED", "PENDING_SUPERVISOR_APPROVAL"].includes(openAttempt.status)
+    ) {
       return {
         attempt: openAttempt,
         requiresFaceVerification: false,
-        serverNow: now.toISOString(),
+        examPaused: exam.status === "paused" || session.status === "paused",
+        serverNow: nowIso,
       };
     }
 
-    // Transition NOT_STARTED / LOGGED_IN / DISCONNECTED / APPROVED_TO_RESUME -> active state
     const nextStatus: AttemptStatus =
       openAttempt.status === "APPROVED_TO_RESUME"
         ? "RESUMED"
@@ -116,9 +125,10 @@ export async function startOrResumeExamAttempt(params: {
       .update({
         status: nextStatus,
         connection_status: "online",
-        last_heartbeat_at: now.toISOString(),
-        active_session_token_id: params.sessionTokenId || openAttempt.active_session_token_id,
-        server_timestamp: now.toISOString(),
+        last_heartbeat_at: nowIso,
+        active_session_token_id:
+          params.sessionTokenId || openAttempt.active_session_token_id,
+        server_timestamp: nowIso,
       })
       .eq("id", openAttempt.id)
       .select("*")
@@ -127,22 +137,60 @@ export async function startOrResumeExamAttempt(params: {
     return {
       attempt: updatedAttempt || openAttempt,
       requiresFaceVerification: false,
-      serverNow: now.toISOString(),
+      serverNow: nowIso,
     };
   }
 
-  // Creating a new attempt: verify max_attempts
+  // Starting a brand-new attempt requires active exam/session schedule & verified token
+  if (
+    !["scheduled", "active"].includes(exam.status) ||
+    !["scheduled", "active"].includes(session.status)
+  ) {
+    throw new Error(`Ujian berstatus "${exam.status}" dan tidak dapat dimulai saat ini.`);
+  }
+
+  if (now < new Date(session.starts_at) || now > new Date(session.ends_at)) {
+    throw new Error("Di luar jadwal waktu sesi ujian.");
+  }
+
+  if (!params.tokenId) {
+    throw new Error("Token ujian yang terverifikasi diperlukan untuk memulai ujian.");
+  }
+
+  const { data: tokenRow } = await admin
+    .from("exam_tokens")
+    .select("id, status, valid_from, valid_until, exam_id, session_id")
+    .eq("id", params.tokenId)
+    .eq("exam_id", exam.id)
+    .eq("session_id", session.id)
+    .maybeSingle();
+
+  if (
+    !tokenRow ||
+    tokenRow.status !== "active" ||
+    now < new Date(tokenRow.valid_from) ||
+    now > new Date(tokenRow.valid_until)
+  ) {
+    throw new Error("Token ujian tidak valid, sudah dicabut, atau kedaluwarsa.");
+  }
+
+  const latestAttempt = existingAttempts?.[0];
+  if (latestAttempt?.status === "TERMINATED" && !enrollment.retake_allowed) {
+    throw new Error("Ujian Anda sebelumnya telah dihentikan oleh Pengawas.");
+  }
+
   const attemptCount = existingAttempts?.length || 0;
   const maxAllowed = exam.max_attempts + (enrollment.extra_attempts_granted || 0);
+  const usingRetakeAllowance = attemptCount >= maxAllowed && Boolean(enrollment.retake_allowed);
   if (attemptCount >= maxAllowed && !enrollment.retake_allowed) {
     throw new Error("Batas percobaan ujian telah tercapai.");
   }
 
-  // Load exam questions to build deterministic stored sequence per attempt
   const { data: examQuestions } = await admin
     .from("exam_questions")
     .select("question_id, question_order")
     .eq("exam_id", exam.id)
+    .eq("school_id", student.school_id)
     .order("question_order", { ascending: true });
 
   if (!examQuestions || examQuestions.length === 0) {
@@ -156,16 +204,18 @@ export async function startOrResumeExamAttempt(params: {
     randomInt: (max) => crypto.randomInt(0, max),
   });
 
-  // Build option order per question if shuffle_options = true
   const { data: allOptions } = await admin
     .from("question_options")
     .select("id, question_id, sort_order")
+    .eq("school_id", student.school_id)
     .in("question_id", orderedQuestionIds)
     .order("sort_order", { ascending: true });
 
   const optionSequences: Record<string, string[]> = {};
   for (const qId of orderedQuestionIds) {
-    const qOpts = (allOptions || []).filter((o) => o.question_id === qId).map((o) => o.id);
+    const qOpts = (allOptions || [])
+      .filter((o) => o.question_id === qId)
+      .map((o) => o.id);
     optionSequences[qId] = exam.shuffle_options ? shuffleArray(qOpts) : qOpts;
   }
 
@@ -185,7 +235,7 @@ export async function startOrResumeExamAttempt(params: {
       exam_id: exam.id,
       session_id: session.id,
       student_id: student.id,
-      token_id: params.tokenId ?? null,
+      token_id: tokenRow.id,
       attempt_number: attemptCount + 1,
       status: initialStatus,
       question_sequence: orderedQuestionIds,
@@ -193,18 +243,52 @@ export async function startOrResumeExamAttempt(params: {
       face_verification_status: exam.face_verification_enabled ? "pending" : "not_required",
       active_session_token_id: params.sessionTokenId ?? null,
       connection_status: "online",
-      started_at: now.toISOString(),
+      started_at: nowIso,
       deadline_at: effectiveDeadline.toISOString(),
-      last_heartbeat_at: now.toISOString(),
-      server_timestamp: now.toISOString(),
+      last_heartbeat_at: nowIso,
+      server_timestamp: nowIso,
       created_by: params.studentProfileId,
       updated_by: params.studentProfileId,
     })
     .select("*")
     .single();
 
-  if (createErr || !created) {
-    throw new Error(createErr?.message || "Gagal memulai sesi ujian.");
+  if (createErr) {
+    // Recover idempotently if concurrent start requests collided on unique attempt_number
+    if (createErr.code === "23505") {
+      const { data: raceAttempt } = await admin
+        .from("exam_attempts")
+        .select("*")
+        .eq("exam_id", exam.id)
+        .eq("student_id", student.id)
+        .order("attempt_number", { ascending: false })
+        .limit(1)
+        .maybeSingle();
+      if (raceAttempt) {
+        return {
+          attempt: raceAttempt,
+          requiresFaceVerification: Boolean(
+            exam.face_verification_enabled &&
+              !["verified", "manual_approved", "manual_pending"].includes(
+                raceAttempt.face_verification_status
+              )
+          ),
+          serverNow: nowIso,
+        };
+      }
+    }
+    throw new Error(createErr.message || "Gagal memulai sesi ujian.");
+  }
+
+  if (!created) {
+    throw new Error("Gagal memulai sesi ujian.");
+  }
+
+  if (usingRetakeAllowance) {
+    await admin
+      .from("exam_session_students")
+      .update({ retake_allowed: false, updated_by: params.studentProfileId })
+      .eq("id", enrollment.id);
   }
 
   await admin.from("exam_activity_logs").insert({
@@ -221,7 +305,7 @@ export async function startOrResumeExamAttempt(params: {
   return {
     attempt: created,
     requiresFaceVerification: exam.face_verification_enabled,
-    serverNow: now.toISOString(),
+    serverNow: nowIso,
   };
 }
 
@@ -259,28 +343,22 @@ export async function getSanitizedExamPayload(
   const [
     { data: exam },
     { data: session },
-    { data: examQuestions },
-    { data: savedAnswers },
     schoolBranding,
   ] = await Promise.all([
     admin
       .from("exams")
-      .select("id, title, description, duration_minutes, anti_cheat_config, face_verification_enabled, status, subject_id, subjects(name)")
+      .select(
+        "id, title, description, duration_minutes, anti_cheat_config, face_verification_enabled, status, subject_id, subjects(name)"
+      )
       .eq("id", attempt.exam_id)
+      .eq("school_id", attempt.school_id)
       .single(),
     admin
       .from("exam_sessions")
-      .select("id, name, session_number, starts_at, ends_at")
+      .select("id, name, session_number, starts_at, ends_at, status")
       .eq("id", attempt.session_id)
+      .eq("exam_id", attempt.exam_id)
       .single(),
-    admin
-      .from("exam_questions")
-      .select("question_id, weight")
-      .eq("exam_id", attempt.exam_id),
-    admin
-      .from("student_answers")
-      .select("question_id, selected_option_id, selected_option_ids, statement_answers, essay_answer, is_flagged, is_answered, answer_version, server_timestamp")
-      .eq("attempt_id", attempt.id),
     loadSchoolBranding(admin, attempt.school_id),
   ]);
 
@@ -288,48 +366,141 @@ export async function getSanitizedExamPayload(
     throw new Error("Konfigurasi ujian tidak ditemukan.");
   }
 
+  if (
+    exam.face_verification_enabled &&
+    !["verified", "manual_approved", "manual_pending"].includes(
+      attempt.face_verification_status
+    )
+  ) {
+    throw new Error("Verifikasi wajah wajib diselesaikan terlebih dahulu.");
+  }
+
+  const now = new Date();
+  const isExamPaused = exam.status === "paused" || session.status === "paused";
+  const isLockedState =
+    isExamPaused ||
+    ["PAUSED", "LOCKED", "PENDING_SUPERVISOR_APPROVAL", "TERMINATED", "SUBMITTED"].includes(
+      attempt.status
+    );
+
+  const deadlineMs = attempt.deadline_at ? new Date(attempt.deadline_at).getTime() : now.getTime();
+  const refTimeMs =
+    isLockedState && attempt.paused_at
+      ? new Date(attempt.paused_at).getTime()
+      : now.getTime();
+  const remainingSeconds =
+    attempt.status === "SUBMITTED" || attempt.status === "TERMINATED"
+      ? 0
+      : Math.max(0, Math.floor((deadlineMs - refTimeMs) / 1000));
+
+  const schoolSummary = schoolBranding
+    ? {
+        name: schoolBranding.name,
+        code: schoolBranding.code,
+        logo_url: schoolBranding.logoUrl,
+      }
+    : null;
+
+  if (isLockedState) {
+    const { data: publishedResult } =
+      attempt.status === "SUBMITTED"
+        ? await admin
+            .from("exam_results")
+            .select("percentage, is_passed, is_published")
+            .eq("attempt_id", attempt.id)
+            .eq("is_published", true)
+            .maybeSingle()
+        : { data: null };
+
+    return {
+      attempt,
+      exam,
+      session,
+      student,
+      school: schoolSummary,
+      questions: [] as StudentExamQuestionDTO[],
+      savedAnswers: [] as StudentSavedAnswerState[],
+      examPaused: isExamPaused,
+      publishedResult: publishedResult || null,
+      serverNow: now.toISOString(),
+      remainingSeconds,
+    };
+  }
+
   const sequence: string[] = Array.isArray(attempt.question_sequence)
     ? attempt.question_sequence
     : [];
   const optionSeqMap = (attempt.option_sequences || {}) as Record<string, string[]>;
+
+  const [{ data: examQuestions }, { data: savedAnswers }] = await Promise.all([
+    admin
+      .from("exam_questions")
+      .select("question_id, weight")
+      .eq("exam_id", attempt.exam_id)
+      .eq("school_id", attempt.school_id),
+    admin
+      .from("student_answers")
+      .select(
+        "question_id, selected_option_id, selected_option_ids, statement_answers, essay_answer, is_flagged, is_answered, answer_version, server_timestamp"
+      )
+      .eq("attempt_id", attempt.id),
+  ]);
+
   const weightMap = new Map(
     (examQuestions || []).map((eq) => [eq.question_id, Number(eq.weight)])
   );
 
-  // Explicit column projection: NEVER select explanation_html, is_correct, or is_true!
+  // Explicit column projection: NEVER select non-sanitized answer key columns!
   const [{ data: questions }, { data: options }, { data: statements }, { data: media }] =
-    await Promise.all([
-      admin
-        .from("questions")
-        .select("id, question_type, stem_html, has_math")
-        .in("id", sequence),
-      admin
-        .from("question_options")
-        .select("id, question_id, option_label, content_html, sort_order")
-        .in("question_id", sequence)
-        .order("sort_order", { ascending: true }),
-      admin
-        .from("question_statements")
-        .select("id, question_id, statement_html, weight, sort_order")
-        .in("question_id", sequence)
-        .order("sort_order", { ascending: true }),
-      admin
-        .from("question_media")
-        .select("id, question_id, media_type, bucket_name, storage_path, file_name, mime_type, caption")
-        .in("question_id", sequence)
-        .eq("status", "active"),
-    ]);
+    sequence.length > 0
+      ? await Promise.all([
+          admin
+            .from("questions")
+            .select("id, question_type, stem_html, has_math")
+            .eq("school_id", attempt.school_id)
+            .in("id", sequence),
+          admin
+            .from("question_options")
+            .select("id, question_id, option_label, content_html, sort_order")
+            .eq("school_id", attempt.school_id)
+            .in("question_id", sequence)
+            .order("sort_order", { ascending: true }),
+          admin
+            .from("question_statements")
+            .select("id, question_id, statement_html, weight, sort_order")
+            .eq("school_id", attempt.school_id)
+            .in("question_id", sequence)
+            .order("sort_order", { ascending: true }),
+          admin
+            .from("question_media")
+            .select(
+              "id, question_id, media_type, bucket_name, storage_path, file_name, mime_type, caption"
+            )
+            .eq("school_id", attempt.school_id)
+            .in("question_id", sequence)
+            .eq("status", "active"),
+        ])
+      : [{ data: [] }, { data: [] }, { data: [] }, { data: [] }];
 
   const questionLookup = new Map((questions || []).map((q) => [q.id, q]));
 
-  // Sign private storage URLs (valid 60 minutes)
+  // Cover full exam duration + 60m buffer and sign media URLs in parallel
+  const mediaTtlSeconds = Math.max(
+    3600,
+    Math.min(86400, (Number(exam.duration_minutes) || 60) * 60 + 3600)
+  );
   const signedMediaMap = new Map<string, string>();
-  for (const m of media || []) {
-    const { data: signed } = await admin.storage
-      .from(m.bucket_name)
-      .createSignedUrl(m.storage_path, 3600);
-    if (signed?.signedUrl) {
-      signedMediaMap.set(m.id, signed.signedUrl);
+  if (media && media.length > 0) {
+    const signedResults = await Promise.all(
+      media.map(async (m) => {
+        const { data: signed } = await admin.storage
+          .from(m.bucket_name)
+          .createSignedUrl(m.storage_path, mediaTtlSeconds);
+        return { id: m.id, url: signed?.signedUrl || "" };
+      })
+    );
+    for (const item of signedResults) {
+      if (item.url) signedMediaMap.set(item.id, item.url);
     }
   }
 
@@ -386,24 +557,16 @@ export async function getSanitizedExamPayload(
     });
   });
 
-  const now = new Date();
-  const deadlineMs = attempt.deadline_at ? new Date(attempt.deadline_at).getTime() : now.getTime();
-  const remainingSeconds = Math.max(0, Math.floor((deadlineMs - now.getTime()) / 1000));
-
   return {
     attempt,
     exam,
     session,
     student,
-    school: schoolBranding
-      ? {
-          name: schoolBranding.name,
-          code: schoolBranding.code,
-          logo_url: schoolBranding.logoUrl,
-        }
-      : null,
+    school: schoolSummary,
     questions: sanitizedQuestions,
     savedAnswers: (savedAnswers || []) as StudentSavedAnswerState[],
+    examPaused: false,
+    publishedResult: null,
     serverNow: now.toISOString(),
     remainingSeconds,
   };
@@ -417,6 +580,7 @@ export async function submitStudentAttempt(params: {
 }) {
   const admin = createSupabaseAdminClient();
   const now = new Date();
+  const nowIso = now.toISOString();
 
   const { data: student } = await admin
     .from("students")
@@ -452,27 +616,70 @@ export async function submitStudentAttempt(params: {
     throw new Error("Ujian ini telah dihentikan oleh Pengawas dan tidak dapat dikirim.");
   }
 
+  if (
+    !params.autoSubmittedByTimeout &&
+    ["PAUSED", "LOCKED", "PENDING_SUPERVISOR_APPROVAL", "LOGGED_IN", "NOT_STARTED"].includes(
+      attempt.status
+    )
+  ) {
+    throw new Error(
+      `Ujian tidak dapat dikirim saat status "${attempt.status}". Hubungi Pengawas ruangan.`
+    );
+  }
+
+  if (!params.autoSubmittedByTimeout) {
+    const { data: examState } = await admin
+      .from("exams")
+      .select("status")
+      .eq("id", attempt.exam_id)
+      .maybeSingle();
+    if (examState?.status === "paused") {
+      throw new Error("Ujian sedang dijeda sementara oleh Pengawas/Admin.");
+    }
+  }
+
   const { data: updatedAttempt, error: updErr } = await admin
     .from("exam_attempts")
     .update({
       status: "SUBMITTED",
       connection_status: "offline",
-      submitted_at: now.toISOString(),
-      server_timestamp: now.toISOString(),
+      submitted_at: nowIso,
+      server_timestamp: nowIso,
       updated_by: params.studentProfileId,
     })
     .eq("id", attempt.id)
+    .not("status", "in", '("SUBMITTED","TERMINATED")')
     .select("*")
-    .single();
+    .maybeSingle();
 
-  if (updErr || !updatedAttempt) {
-    throw new Error(updErr?.message || "Gagal menyelesaikan attempt.");
+  if (updErr) {
+    throw new Error(updErr.message || "Gagal menyelesaikan attempt.");
   }
 
-  await admin
+  if (!updatedAttempt) {
+    const { data: current } = await admin
+      .from("exam_attempts")
+      .select("*")
+      .eq("id", attempt.id)
+      .single();
+    if (current?.status === "TERMINATED") {
+      throw new Error("Ujian ini telah dihentikan oleh Pengawas.");
+    }
+    const { data: existingResult } = await admin
+      .from("exam_results")
+      .select("*")
+      .eq("attempt_id", attempt.id)
+      .maybeSingle();
+    return { attempt: current || attempt, result: existingResult, alreadySubmitted: true };
+  }
+
+  const { error: lockErr } = await admin
     .from("student_answers")
     .update({ status: "locked" })
     .eq("attempt_id", attempt.id);
+  if (lockErr) {
+    throw new Error(lockErr.message);
+  }
 
   const result = await gradeAttemptOnServer(attempt.id);
 
@@ -484,7 +691,9 @@ export async function submitStudentAttempt(params: {
       attempt_id: attempt.id,
       student_id: attempt.student_id,
       user_id: params.studentProfileId,
-      activity_type: params.autoSubmittedByTimeout ? "EXAM_AUTO_SUBMITTED_TIMEOUT" : "EXAM_SUBMITTED",
+      activity_type: params.autoSubmittedByTimeout
+        ? "EXAM_AUTO_SUBMITTED_TIMEOUT"
+        : "EXAM_SUBMITTED",
       description: params.reason || "Siswa mengirim ujian",
     }),
     recordAuditLog({

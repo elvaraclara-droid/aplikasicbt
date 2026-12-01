@@ -87,37 +87,47 @@ export default function SchoolDataManagementPage() {
   const loadData = useCallback(async () => {
     try {
       const res = await fetch("/api/admin/academic");
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        toast.error(data.error || "Gagal memuat profil akademik sekolah");
+        return;
+      }
       setSchool(data.school);
       setSettings(data.settings);
       setAcademicYears(data.academicYears || []);
       setSemesters(data.semesters || []);
       setClasses(data.classes || []);
       setSubjects(data.subjects || []);
+    } catch {
+      toast.error("Koneksi bermasalah saat memuat data sekolah.");
     } finally {
       setLoading(false);
     }
   }, []);
 
   useEffect(() => {
-    loadData();
+    void loadData();
   }, [loadData]);
 
   async function saveEntity(entity: string, payload: Record<string, unknown>, onOk?: () => void) {
-    const res = await fetch("/api/admin/academic", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ entity, payload }),
-    });
-    const data = await res.json();
-    if (!res.ok) {
-      toast.error(data.error || "Gagal menyimpan data");
-      return;
+    try {
+      const res = await fetch("/api/admin/academic", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ entity, payload }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        toast.error(data.error || "Gagal menyimpan data");
+        return;
+      }
+      toast.success("Data berhasil disimpan.");
+      onOk?.();
+      await loadData();
+      router.refresh();
+    } catch {
+      toast.error("Koneksi gagal saat menyimpan data sekolah.");
     }
-    toast.success("Data berhasil disimpan.");
-    onOk?.();
-    loadData();
-    router.refresh();
   }
 
   async function handleLogoUpload(e: React.ChangeEvent<HTMLInputElement>) {

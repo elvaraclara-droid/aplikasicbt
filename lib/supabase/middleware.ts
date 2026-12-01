@@ -1,6 +1,6 @@
 import { createServerClient, type CookieOptions } from "@supabase/ssr";
 import { NextResponse, type NextRequest } from "next/server";
-import { publicEnv, isSupabasePublicConfigured } from "@/lib/env";
+import { publicEnv, isSupabasePublicConfigured } from "@/lib/public-env";
 
 const ROLE_ROUTE_PREFIXES = [
   "/super-admin",

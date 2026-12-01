@@ -34,7 +34,9 @@ Deno.serve(async (req) => {
     const supabaseUrl = Deno.env.get("SUPABASE_URL")!;
     const anonKey = Deno.env.get("SUPABASE_ANON_KEY")!;
     const serviceKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
-    const pepper = Deno.env.get("TOKEN_HASH_PEPPER") || serviceKey;
+    const pepper =
+      Deno.env.get("TOKEN_HASH_PEPPER") ||
+      (await hmacSha256Hex(serviceKey, "cbt-smart-exam:token-hash-pepper"));
 
     const userClient = createClient(supabaseUrl, anonKey, {
       global: { headers: { Authorization: authHeader } },
@@ -70,9 +72,23 @@ Deno.serve(async (req) => {
       !tokenRow ||
       tokenRow.status !== "active" ||
       now < new Date(tokenRow.valid_from) ||
-      now > new Date(tokenRow.valid_until)
+      now > new Date(tokenRow.valid_until) ||
+      (tokenRow.max_uses !== null && tokenRow.use_count >= tokenRow.max_uses)
     ) {
-      return new Response(JSON.stringify({ valid: false, error: "Token tidak aktif atau kedaluwarsa" }), {
+      return new Response(JSON.stringify({ valid: false, error: "Token tidak aktif, kedaluwarsa, atau kuota habis" }), {
+        status: 403,
+        headers: { ...corsHeaders, "Content-Type": "application/json" },
+      });
+    }
+
+    const { data: exam } = await admin
+      .from("exams")
+      .select("status")
+      .eq("id", tokenRow.exam_id)
+      .maybeSingle();
+
+    if (!exam || !["published", "active"].includes(exam.status)) {
+      return new Response(JSON.stringify({ valid: false, error: "Ujian belum atau tidak sedang dibuka" }), {
         status: 403,
         headers: { ...corsHeaders, "Content-Type": "application/json" },
       });

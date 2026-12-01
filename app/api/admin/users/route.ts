@@ -2,7 +2,12 @@ import { NextResponse, type NextRequest } from "next/server";
 import { z } from "zod";
 import crypto from "crypto";
 import { requireRoleApi } from "@/lib/auth/session";
+import {
+  isSameSchoolOrSuperAdmin,
+  resolveTargetSchoolId,
+} from "@/lib/auth/tenant-scope";
 import { createSupabaseAdminClient } from "@/lib/supabase/admin";
+import { fetchAllPagedRows } from "@/lib/supabase/paginate";
 import { recordAuditLog } from "@/lib/security/audit";
 import {
   deleteSchoolStudents,
@@ -13,45 +18,51 @@ export async function GET(request: NextRequest) {
   const auth = await requireRoleApi(["school_admin", "super_admin", "teacher"]);
   if (!auth.ok) return auth.response;
 
-  const schoolId = auth.ctx.profile.school_id;
+  const schoolId = resolveTargetSchoolId(
+    auth.ctx,
+    request.nextUrl.searchParams.get("schoolId")
+  );
   if (!schoolId) {
     return NextResponse.json({ error: "school_id diperlukan" }, { status: 400 });
   }
 
   const roleFilter = request.nextUrl.searchParams.get("role");
   const search = request.nextUrl.searchParams.get("q")?.trim().toLowerCase() || "";
+  const pageParam = Number(request.nextUrl.searchParams.get("page") || "0");
+  const limitParam = Number(request.nextUrl.searchParams.get("limit") || "0");
   const admin = createSupabaseAdminClient();
 
-  const [
-    { data: students },
-    { data: teachers },
-    { data: supervisors },
-    { data: teacherSubjects },
-  ] = await Promise.all([
-    admin
-      .from("students")
-      .select("id, nis, nisn, class_id, status, gender, classes(name, code), profiles!students_profile_id_fkey(id, username, full_name, is_active, status, last_login_at, must_change_password)")
-      .eq("school_id", schoolId)
-      .order("created_at", { ascending: false }),
-    admin
-      .from("teachers")
-      .select("id, nip, nuptk, specialization, status, profiles!teachers_profile_id_fkey(id, username, full_name, display_email, is_active, status, last_login_at)")
-      .eq("school_id", schoolId)
-      .order("created_at", { ascending: false }),
-    admin
+  if (auth.ctx.profile.role === "teacher") {
+    if (roleFilter && roleFilter !== "supervisor") {
+      return NextResponse.json({
+        students: [],
+        teachers: [],
+        supervisors: [],
+        teacherSubjects: [],
+      });
+    }
+
+    const { data: supervisors } = await admin
       .from("profiles")
-      .select("id, username, full_name, display_email, phone, is_active, status, last_login_at, created_at")
+      .select("id, username, full_name, is_active")
       .eq("school_id", schoolId)
       .eq("role", "supervisor")
-      .order("created_at", { ascending: false }),
-    admin
-      .from("teacher_subjects")
-      .select("id, teacher_id, subject_id, class_id, subjects(name, code), classes(name)")
-      .eq("school_id", schoolId),
-  ]);
+      .eq("is_active", true)
+      .order("full_name");
 
-  const filterBySearch = <T extends object>(rows: T[], nameExtractor: (r: T) => string) =>
-    search ? rows.filter((r) => nameExtractor(r).toLowerCase().includes(search)) : rows;
+    const filteredSupervisors = search
+      ? (supervisors || []).filter((p) =>
+          `${p.full_name} ${p.username}`.toLowerCase().includes(search)
+        )
+      : supervisors || [];
+
+    return NextResponse.json({
+      students: [],
+      teachers: [],
+      supervisors: filteredSupervisors,
+      teacherSubjects: [],
+    });
+  }
 
   interface JoinedStudentRow {
     nis: string;
@@ -67,18 +78,62 @@ export async function GET(request: NextRequest) {
     username: string;
   }
 
+  const [students, { data: teachers }, { data: supervisors }, { data: teacherSubjects }] =
+    await Promise.all([
+      fetchAllPagedRows<JoinedStudentRow>((from, to) =>
+        admin
+          .from("students")
+          .select("id, nis, nisn, class_id, status, gender, classes(name, code), profiles!students_profile_id_fkey(id, username, full_name, is_active, status, last_login_at, must_change_password)")
+          .eq("school_id", schoolId)
+          .order("created_at", { ascending: false })
+          .range(from, to) as unknown as PromiseLike<{
+          data: JoinedStudentRow[] | null;
+          error: { message: string } | null;
+        }>
+      ),
+      admin
+        .from("teachers")
+        .select("id, nip, nuptk, specialization, status, profiles!teachers_profile_id_fkey(id, username, full_name, display_email, is_active, status, last_login_at)")
+        .eq("school_id", schoolId)
+        .order("created_at", { ascending: false }),
+      admin
+        .from("profiles")
+        .select("id, username, full_name, display_email, phone, is_active, status, last_login_at, created_at")
+        .eq("school_id", schoolId)
+        .eq("role", "supervisor")
+        .order("created_at", { ascending: false }),
+      admin
+        .from("teacher_subjects")
+        .select("id, teacher_id, subject_id, class_id, subjects(name, code), classes(name)")
+        .eq("school_id", schoolId),
+    ]);
+
+  const filterBySearch = <T extends object>(rows: T[], nameExtractor: (r: T) => string) =>
+    search ? rows.filter((r) => nameExtractor(r).toLowerCase().includes(search)) : rows;
+
   const pickProfile = (p: JoinedStudentRow["profiles"]) =>
     Array.isArray(p) ? p[0] : p;
 
+  const filteredStudents =
+    roleFilter && roleFilter !== "student"
+      ? []
+      : filterBySearch(
+          students,
+          (s) =>
+            `${s.nis} ${s.nisn || ""} ${pickProfile(s.profiles)?.full_name || ""} ${pickProfile(s.profiles)?.username || ""}`
+        );
+
+  const slicePage = <T,>(items: T[]) => {
+    if (pageParam > 0 && limitParam > 0) {
+      const start = (pageParam - 1) * limitParam;
+      return items.slice(start, start + limitParam);
+    }
+    return items;
+  };
+
   return NextResponse.json({
-    students:
-      roleFilter && roleFilter !== "student"
-        ? []
-        : filterBySearch(
-            (students || []) as JoinedStudentRow[],
-            (s) =>
-              `${s.nis} ${s.nisn || ""} ${pickProfile(s.profiles)?.full_name || ""} ${pickProfile(s.profiles)?.username || ""}`
-          ),
+    students: slicePage(filteredStudents),
+    totalStudents: filteredStudents.length,
     teachers:
       roleFilter && roleFilter !== "teacher"
         ? []
@@ -120,12 +175,18 @@ export async function POST(request: NextRequest) {
   const auth = await requireRoleApi(["school_admin", "super_admin"]);
   if (!auth.ok) return auth.response;
 
-  const schoolId = auth.ctx.profile.school_id;
+  const body = await request.json().catch(() => null);
+  const schoolId = resolveTargetSchoolId(
+    auth.ctx,
+    request.nextUrl.searchParams.get("schoolId") ||
+      (body && typeof body === "object" && typeof (body as { school_id?: unknown }).school_id === "string"
+        ? (body as { school_id: string }).school_id
+        : null)
+  );
   if (!schoolId) {
     return NextResponse.json({ error: "Admin harus terikat ke sekolah" }, { status: 400 });
   }
 
-  const body = await request.json().catch(() => null);
   const parsed = createUserSchema.safeParse(body);
   if (!parsed.success) {
     return NextResponse.json(
@@ -135,6 +196,31 @@ export async function POST(request: NextRequest) {
   }
 
   const admin = createSupabaseAdminClient();
+
+  if (parsed.data.role === "student" && parsed.data.class_id) {
+    const { data: cls } = await admin
+      .from("classes")
+      .select("id")
+      .eq("id", parsed.data.class_id)
+      .eq("school_id", schoolId)
+      .maybeSingle();
+    if (!cls) {
+      return NextResponse.json({ error: "Kelas bukan milik sekolah ini" }, { status: 403 });
+    }
+  }
+
+  if (parsed.data.role === "teacher" && parsed.data.subject_ids?.length) {
+    const uniqueSubjectIds = [...new Set(parsed.data.subject_ids)];
+    const { count } = await admin
+      .from("subjects")
+      .select("id", { head: true, count: "exact" })
+      .eq("school_id", schoolId)
+      .in("id", uniqueSubjectIds);
+    if ((count ?? 0) !== uniqueSubjectIds.length) {
+      return NextResponse.json({ error: "Mata pelajaran bukan milik sekolah ini" }, { status: 403 });
+    }
+  }
+
   const username = parsed.data.username.trim().toLowerCase();
   const tempPassword =
     parsed.data.password || `Cbt#${crypto.randomBytes(6).toString("base64url")}`;
@@ -217,14 +303,17 @@ export async function POST(request: NextRequest) {
     }
 
     if (parsed.data.subject_ids?.length) {
-      await admin.from("teacher_subjects").insert(
-        parsed.data.subject_ids.map((subjectId) => ({
+      const { error: tsErr } = await admin.from("teacher_subjects").insert(
+        [...new Set(parsed.data.subject_ids)].map((subjectId) => ({
           school_id: schoolId,
           teacher_id: teacher.id,
           subject_id: subjectId,
           created_by: auth.ctx.userId,
         }))
       );
+      if (tsErr) {
+        return NextResponse.json({ error: tsErr.message }, { status: 400 });
+      }
     }
   }
 
@@ -261,7 +350,6 @@ export async function PATCH(request: NextRequest) {
   const auth = await requireRoleApi(["school_admin", "super_admin"]);
   if (!auth.ok) return auth.response;
 
-  const schoolId = auth.ctx.profile.school_id;
   const body = await request.json().catch(() => null);
   const parsed = patchUserSchema.safeParse(body);
   if (!parsed.success) {
@@ -271,6 +359,26 @@ export async function PATCH(request: NextRequest) {
   const admin = createSupabaseAdminClient();
 
   if (parsed.data.action === "toggle_active" && parsed.data.profileId) {
+    if (parsed.data.profileId === auth.ctx.userId && parsed.data.isActive === false) {
+      return NextResponse.json(
+        { error: "Tidak dapat menonaktifkan akun sendiri" },
+        { status: 400 }
+      );
+    }
+
+    const { data: target } = await admin
+      .from("profiles")
+      .select("id, school_id, role")
+      .eq("id", parsed.data.profileId)
+      .maybeSingle();
+
+    if (!target || !isSameSchoolOrSuperAdmin(auth.ctx, target.school_id)) {
+      return NextResponse.json({ error: "Akses ditolak" }, { status: 403 });
+    }
+    if (target.role === "super_admin" && auth.ctx.profile.role !== "super_admin") {
+      return NextResponse.json({ error: "Akses ditolak" }, { status: 403 });
+    }
+
     const nextActive = Boolean(parsed.data.isActive);
     const { error } = await admin
       .from("profiles")
@@ -279,13 +387,25 @@ export async function PATCH(request: NextRequest) {
         status: nextActive ? "active" : "inactive",
         updated_by: auth.ctx.userId,
       })
-      .eq("id", parsed.data.profileId)
-      .eq("school_id", schoolId);
+      .eq("id", target.id);
 
     if (error) return NextResponse.json({ error: error.message }, { status: 400 });
 
+    if (!nextActive) {
+      await admin
+        .from("user_sessions")
+        .update({
+          is_active: false,
+          revoked_at: new Date().toISOString(),
+          revoked_by: auth.ctx.userId,
+          revoke_reason: "Akun dinonaktifkan oleh Admin",
+        })
+        .eq("user_id", target.id)
+        .eq("is_active", true);
+    }
+
     await recordAuditLog({
-      schoolId,
+      schoolId: target.school_id,
       actorId: auth.ctx.userId,
       actorRole: auth.ctx.profile.role,
       action: nextActive ? "USER_ACTIVATED" : "USER_DEACTIVATED",
@@ -297,14 +417,17 @@ export async function PATCH(request: NextRequest) {
   }
 
   if (parsed.data.action === "reset_password" && parsed.data.profileId) {
-    // Verify user belongs to this school and is not super_admin
     const { data: target } = await admin
       .from("profiles")
       .select("id, school_id, role, username")
       .eq("id", parsed.data.profileId)
-      .single();
+      .maybeSingle();
 
-    if (!target || target.school_id !== schoolId || target.role === "super_admin") {
+    if (
+      !target ||
+      !isSameSchoolOrSuperAdmin(auth.ctx, target.school_id) ||
+      (target.role === "super_admin" && auth.ctx.profile.role !== "super_admin")
+    ) {
       return NextResponse.json({ error: "Akses ditolak" }, { status: 403 });
     }
 
@@ -337,7 +460,7 @@ export async function PATCH(request: NextRequest) {
         .eq("user_id", target.id)
         .eq("is_active", true),
       recordAuditLog({
-        schoolId,
+        schoolId: target.school_id,
         actorId: auth.ctx.userId,
         actorRole: auth.ctx.profile.role,
         action: "USER_PASSWORD_RESET_BY_ADMIN",
@@ -360,13 +483,51 @@ export async function PATCH(request: NextRequest) {
     parsed.data.teacherId &&
     parsed.data.subjectId
   ) {
+    const [{ data: teacher }, { data: subject }] = await Promise.all([
+      admin
+        .from("teachers")
+        .select("id, school_id")
+        .eq("id", parsed.data.teacherId)
+        .maybeSingle(),
+      admin
+        .from("subjects")
+        .select("id, school_id")
+        .eq("id", parsed.data.subjectId)
+        .maybeSingle(),
+    ]);
+
+    if (!teacher || !subject || !isSameSchoolOrSuperAdmin(auth.ctx, teacher.school_id)) {
+      return NextResponse.json({ error: "Akses ditolak" }, { status: 403 });
+    }
+
+    if (subject.school_id !== teacher.school_id) {
+      return NextResponse.json(
+        { error: "Mata pelajaran bukan milik sekolah guru" },
+        { status: 403 }
+      );
+    }
+
+    if (parsed.data.classId) {
+      const { data: cls } = await admin
+        .from("classes")
+        .select("id, school_id")
+        .eq("id", parsed.data.classId)
+        .maybeSingle();
+      if (!cls || cls.school_id !== teacher.school_id) {
+        return NextResponse.json(
+          { error: "Kelas bukan milik sekolah guru" },
+          { status: 403 }
+        );
+      }
+    }
+
     const { data, error } = await admin
       .from("teacher_subjects")
       .upsert(
         {
-          school_id: schoolId,
-          teacher_id: parsed.data.teacherId,
-          subject_id: parsed.data.subjectId,
+          school_id: teacher.school_id,
+          teacher_id: teacher.id,
+          subject_id: subject.id,
           class_id: parsed.data.classId || null,
           status: "active",
           created_by: auth.ctx.userId,
@@ -395,12 +556,17 @@ export async function DELETE(request: NextRequest) {
   const auth = await requireRoleApi(["school_admin", "super_admin"]);
   if (!auth.ok) return auth.response;
 
-  const schoolId = auth.ctx.profile.school_id;
+  const body = await request.json().catch(() => null);
+  const schoolId = resolveTargetSchoolId(
+    auth.ctx,
+    request.nextUrl.searchParams.get("schoolId") ||
+      (body && typeof body === "object" && typeof (body as { schoolId?: unknown }).schoolId === "string"
+        ? (body as { schoolId: string }).schoolId
+        : null)
+  );
   if (!schoolId) {
     return NextResponse.json({ error: "Admin harus terikat ke sekolah" }, { status: 400 });
   }
-
-  const body = await request.json().catch(() => null);
   const queryProfileId = request.nextUrl.searchParams.get("profileId");
 
   const normalizedInput =
