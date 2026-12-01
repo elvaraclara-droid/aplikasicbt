@@ -78,7 +78,7 @@ Deno.serve(async (req) => {
         .maybeSingle(),
     ]);
 
-    if (!exam || exam.status === "paused" || !["published", "active"].includes(exam.status)) {
+    if (!exam || exam.status !== "active") {
       return new Response(JSON.stringify({ error: "Ujian tidak aktif atau sedang dijeda" }), {
         status: 409,
         headers: { ...corsHeaders, "Content-Type": "application/json" },

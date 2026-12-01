@@ -195,7 +195,7 @@ AS $$
 BEGIN
   -- Allow database superuser/migrations, backend service_role, or active super_admin updates cleanly
   IF current_user IN ('postgres', 'service_role', 'supabase_admin')
-     OR COALESCE(auth.role(), '') = 'service_role'
+     OR COALESCE(current_setting('request.jwt.claim.role', true), '') = 'service_role'
      OR private.is_super_admin() THEN
     RETURN NEW;
   END IF;
@@ -210,8 +210,7 @@ BEGIN
 END;
 $$;
 
-DROP TRIGGER IF EXISTS trg_profiles_guard_sensitive ON public.profiles;
-CREATE TRIGGER trg_profiles_guard_sensitive
+CREATE OR REPLACE TRIGGER trg_profiles_guard_sensitive
   BEFORE UPDATE ON public.profiles
   FOR EACH ROW EXECUTE FUNCTION public.guard_profiles_sensitive_columns();
 
@@ -243,17 +242,6 @@ SET allowed_mime_types = ARRAY['image/png', 'image/jpeg', 'image/webp']
 WHERE id = 'school-assets';
 
 -- 3. Fix exam_supervisors nullable session_id uniqueness
-DO $$
-BEGIN
-  DELETE FROM public.exam_supervisors a
-  USING public.exam_supervisors b
-  WHERE a.session_id IS NULL
-    AND b.session_id IS NULL
-    AND a.exam_id = b.exam_id
-    AND a.supervisor_id = b.supervisor_id
-    AND a.ctid < b.ctid;
-END $$;
-
 CREATE UNIQUE INDEX IF NOT EXISTS idx_exam_supervisors_exam_wide_unique
   ON public.exam_supervisors(exam_id, supervisor_id)
   WHERE session_id IS NULL;

@@ -73,6 +73,14 @@ export default function SupervisorMonitoringRoomPage() {
   const [statusFilter, setStatusFilter] = useState("ALL");
   const [search, setSearch] = useState("");
   const [debouncedSearch, setDebouncedSearch] = useState("");
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(50);
+  const [pagination, setPagination] = useState({
+    page: 1,
+    pageSize: 50,
+    totalFiltered: 0,
+    totalPages: 1,
+  });
 
   // Student Detail Drawer / Modal
   const [selectedParticipant, setSelectedParticipant] =
@@ -93,17 +101,24 @@ export default function SupervisorMonitoringRoomPage() {
   const filterStateRef = useRef({
     statusFilter: "ALL",
     search: "",
+    page: 1,
+    pageSize: 50,
     selectedAttemptId: null as string | null,
   });
   filterStateRef.current = {
     statusFilter,
     search: debouncedSearch,
+    page,
+    pageSize,
     selectedAttemptId: selectedParticipant?.attempt_id ?? null,
   };
   const realtimeDebounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
-    const t = setTimeout(() => setDebouncedSearch(search), 300);
+    const t = setTimeout(() => {
+      setPage(1);
+      setDebouncedSearch(search);
+    }, 300);
     return () => clearTimeout(t);
   }, [search]);
 
@@ -119,6 +134,8 @@ export default function SupervisorMonitoringRoomPage() {
         const qs = new URLSearchParams();
         if (currentFilter.statusFilter !== "ALL") qs.set("status", currentFilter.statusFilter);
         if (currentFilter.search.trim()) qs.set("q", currentFilter.search.trim());
+        qs.set("page", String(currentFilter.page));
+        qs.set("pageSize", String(currentFilter.pageSize));
         if (targetDetailAttemptId) qs.set("attemptId", targetDetailAttemptId);
 
         const res = await fetch(`/api/supervisor/monitoring/${examId}?${qs.toString()}`);
@@ -134,6 +151,16 @@ export default function SupervisorMonitoringRoomPage() {
         setSummary(data.summary || {});
         const nextParticipants: SupervisorMonitoringParticipant[] = data.participants || [];
         setParticipants(nextParticipants);
+        if (data.pagination) {
+          setPagination(data.pagination);
+        } else {
+          setPagination({
+            page: 1,
+            pageSize: nextParticipants.length || 50,
+            totalFiltered: nextParticipants.length,
+            totalPages: 1,
+          });
+        }
         setSelectedParticipant((prev) => {
           if (!prev) return null;
           return (
@@ -154,7 +181,7 @@ export default function SupervisorMonitoringRoomPage() {
 
   useEffect(() => {
     void fetchMonitoring();
-  }, [fetchMonitoring, statusFilter, debouncedSearch]);
+  }, [fetchMonitoring, statusFilter, debouncedSearch, page, pageSize]);
 
   // Selective Supabase Realtime subscription scoped ONLY to this exam_id (debounced against storms)
   useEffect(() => {
@@ -330,7 +357,9 @@ export default function SupervisorMonitoringRoomPage() {
       <Card>
         <CardHeader className="pb-4">
           <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-            <CardTitle>Daftar Peserta Sesi ({participants.length})</CardTitle>
+            <CardTitle>
+              Daftar Peserta Sesi ({pagination.totalFiltered || participants.length})
+            </CardTitle>
             <div className="flex flex-col gap-2 sm:flex-row">
               <div className="relative">
                 <Search className="absolute top-2.5 left-3 h-4 w-4 text-slate-400" />
@@ -343,7 +372,10 @@ export default function SupervisorMonitoringRoomPage() {
               </div>
               <SelectNative
                 value={statusFilter}
-                onChange={(e) => setStatusFilter(e.target.value)}
+                onChange={(e) => {
+                  setPage(1);
+                  setStatusFilter(e.target.value);
+                }}
                 className="sm:w-56"
               >
                 {ALL_STATUSES.map((s) => (
@@ -351,6 +383,19 @@ export default function SupervisorMonitoringRoomPage() {
                     {s.label}
                   </option>
                 ))}
+              </SelectNative>
+              <SelectNative
+                aria-label="Jumlah peserta per halaman"
+                value={String(pageSize)}
+                onChange={(e) => {
+                  setPage(1);
+                  setPageSize(Number(e.target.value));
+                }}
+                className="sm:w-32"
+              >
+                <option value="25">25 / hal</option>
+                <option value="50">50 / hal</option>
+                <option value="100">100 / hal</option>
               </SelectNative>
             </div>
           </div>
@@ -416,6 +461,36 @@ export default function SupervisorMonitoringRoomPage() {
               </tbody>
             </table>
           </div>
+
+          {pagination.totalPages > 1 && (
+            <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 pt-3 text-xs text-slate-600">
+              <span>
+                Halaman <strong>{pagination.page}</strong> dari{" "}
+                <strong>{pagination.totalPages}</strong> ({pagination.totalFiltered} peserta
+                sesuai filter)
+              </span>
+              <div className="flex items-center gap-2">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={pagination.page <= 1}
+                  onClick={() => setPage((p) => Math.max(1, p - 1))}
+                >
+                  Sebelumnya
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={pagination.page >= pagination.totalPages}
+                  onClick={() => setPage((p) => Math.min(pagination.totalPages, p + 1))}
+                >
+                  Berikutnya
+                </Button>
+              </div>
+            </div>
+          )}
         </CardContent>
       </Card>
 

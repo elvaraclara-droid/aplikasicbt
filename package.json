@@ -12,6 +12,7 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "test:security": "vitest run tests/security",
+    "test:e2e": "playwright test",
     "loadtest": "node scripts/load-test.mjs"
   },
   "dependencies": {
@@ -49,6 +50,7 @@
     "zod": "^3.24.3"
   },
   "devDependencies": {
+    "@playwright/test": "^1.65.1",
     "@tailwindcss/postcss": "^4.0.14",
     "@types/katex": "^0.16.7",
     "@types/node": "^22.13.10",

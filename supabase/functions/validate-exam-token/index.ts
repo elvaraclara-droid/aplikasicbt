@@ -87,7 +87,7 @@ Deno.serve(async (req) => {
       .eq("id", tokenRow.exam_id)
       .maybeSingle();
 
-    if (!exam || !["published", "active"].includes(exam.status)) {
+    if (!exam || exam.status !== "active") {
       return new Response(JSON.stringify({ valid: false, error: "Ujian belum atau tidak sedang dibuka" }), {
         status: 403,
         headers: { ...corsHeaders, "Content-Type": "application/json" },

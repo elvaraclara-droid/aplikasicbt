@@ -41,3 +41,16 @@ jobs:
           TOKEN_HASH_PEPPER: ci-placeholder-pepper-0123456789abcdef0123456789abcdef
           SESSION_SIGNING_SECRET: ci-placeholder-session-secret-0123456789abcdef
         run: npm run build
+
+      - name: Install Playwright Browser (Chromium)
+        run: npx playwright install --with-deps chromium
+
+      - name: Run Playwright E2E Smoke & Security Tests
+        env:
+          NEXT_PUBLIC_SUPABASE_URL: https://example.supabase.co
+          NEXT_PUBLIC_SUPABASE_ANON_KEY: ci-placeholder-anon-key
+          NEXT_PUBLIC_APP_URL: http://127.0.0.1:3000
+          SUPABASE_SERVICE_ROLE_KEY: ci-placeholder-service-role-key
+          TOKEN_HASH_PEPPER: ci-placeholder-pepper-0123456789abcdef0123456789abcdef
+          SESSION_SIGNING_SECRET: ci-placeholder-session-secret-0123456789abcdef
+        run: npm run test:e2e

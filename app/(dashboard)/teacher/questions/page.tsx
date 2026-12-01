@@ -15,6 +15,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { MathRichContent } from "@/components/exam/math-content";
+import { QuestionRichTextEditor } from "@/components/questions/rich-text-toolbar";
 import { containsMathDelimiters } from "@/lib/exam/math-scan";
 import type { DifficultyLevel, McmaScoringMode, QuestionType } from "@/types/database";
 import type { QuestionBankView, QuestionView, SubjectRef } from "@/types/views";
@@ -627,16 +628,15 @@ export default function TeacherQuestionsPage() {
               )}
             </div>
 
-            <div className="space-y-1">
-              <Label>Pertanyaan (HTML aman / teks / rumus KaTeX)</Label>
-              <Textarea
-                required
-                rows={4}
-                placeholder="Tuliskan teks pertanyaan di sini..."
-                value={stemHtml}
-                onChange={(e) => setStemHtml(e.target.value)}
-              />
-            </div>
+            <QuestionRichTextEditor
+              id="createQuestionStem"
+              label="Pertanyaan (Rich Text / HTML aman / rumus KaTeX)"
+              required
+              rows={4}
+              placeholder="Tuliskan teks pertanyaan di sini atau gunakan toolbar pemformatan & rumus..."
+              value={stemHtml}
+              onChange={setStemHtml}
+            />
 
             {/* Options for single_choice & mcma */}
             {(qType === "single_choice" || qType === "mcma") && (
@@ -912,16 +912,14 @@ export default function TeacherQuestionsPage() {
                   </div>
                 )}
 
-                <div className="space-y-1">
-                  <Label htmlFor="editQStem">Teks Soal (mendukung HTML &amp; rumus $...$)</Label>
-                  <Textarea
-                    id="editQStem"
-                    rows={4}
-                    required
-                    value={editStemHtml}
-                    onChange={(e) => setEditStemHtml(e.target.value)}
-                  />
-                </div>
+                <QuestionRichTextEditor
+                  id="editQStem"
+                  label="Teks Soal (Rich Text / HTML / rumus $...$)"
+                  required
+                  rows={4}
+                  value={editStemHtml}
+                  onChange={setEditStemHtml}
+                />
 
                 {(editingQuestion.question_type === "single_choice" ||
                   editingQuestion.question_type === "mcma") && (

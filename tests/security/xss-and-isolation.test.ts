@@ -56,6 +56,14 @@ describe("Security Controls: XSS, Secret Isolation & Answer Key Protection", () 
     expect(sql0012).toContain("REVOKE ALL ON FUNCTION public.get_exam_item_analysis");
   });
 
+  it("configures strict Content-Security-Policy and security headers in next.config.ts", () => {
+    const nextCfg = fs.readFileSync(path.join(process.cwd(), "next.config.ts"), "utf8");
+    expect(nextCfg).toContain("Content-Security-Policy");
+    expect(nextCfg).toContain("object-src 'none'");
+    expect(nextCfg).toContain("frame-ancestors 'none'");
+    expect(nextCfg).toContain("X-Frame-Options");
+  });
+
   it("redacts sensitive keys in audit metadata", () => {
     const cleaned = sanitizeAuditMetadata({
       username: "siswa1",

@@ -229,6 +229,25 @@ export async function GET(
     );
   }
 
+  const returnAll = request.nextUrl.searchParams.get("all") === "1";
+  const requestedPage = Number(request.nextUrl.searchParams.get("page") || "1");
+  const requestedPageSize = Number(request.nextUrl.searchParams.get("pageSize") || "50");
+  const totalFiltered = filtered.length;
+  const pageSize = returnAll
+    ? Math.max(totalFiltered, 1)
+    : Number.isFinite(requestedPageSize)
+      ? Math.max(10, Math.min(200, Math.floor(requestedPageSize)))
+      : 50;
+  const totalPages = Math.max(1, Math.ceil(totalFiltered / pageSize));
+  const page = returnAll
+    ? 1
+    : Number.isFinite(requestedPage)
+      ? Math.max(1, Math.min(totalPages, Math.floor(requestedPage)))
+      : 1;
+  const pagedParticipants = returnAll
+    ? filtered
+    : filtered.slice((page - 1) * pageSize, page * pageSize);
+
   let detail = null;
   if (detailAttemptId && z.string().uuid().safeParse(detailAttemptId).success) {
     const [{ data: securityEvents }, { data: supervisorActions }, { data: faceRecords }] =
@@ -284,7 +303,13 @@ export async function GET(
   return NextResponse.json({
     exam,
     summary,
-    participants: filtered,
+    participants: pagedParticipants,
+    pagination: {
+      page,
+      pageSize,
+      totalFiltered,
+      totalPages,
+    },
     detail,
     serverNow: new Date().toISOString(),
   });
