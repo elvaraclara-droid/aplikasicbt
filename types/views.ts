@@ -28,6 +28,7 @@ export interface SchoolSummaryRow {
   education_level: string;
   city: string | null;
   status: string;
+  kiosk_exit_pin?: string;
 }
 
 export interface SchoolAdminSummaryRow {

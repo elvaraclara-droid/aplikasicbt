@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useCallback, useEffect, useState } from "react";
-import { Building2, Users, BookOpen, Activity, Loader2, Plus, Database, Shield } from "lucide-react";
+import { Building2, Users, BookOpen, Activity, Loader2, Plus, Database, Shield, KeyRound, Save } from "lucide-react";
 import { toast } from "sonner";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -29,6 +29,10 @@ export default function SuperAdminDashboardPage() {
   const [schoolName, setSchoolName] = useState("");
   const [eduLevel, setEduLevel] = useState("SMA");
   const [city, setCity] = useState("");
+  const [initialKioskPin, setInitialKioskPin] = useState("CBT2026");
+  const [editingPinSchoolId, setEditingPinSchoolId] = useState<string | null>(null);
+  const [editingPinValue, setEditingPinValue] = useState("");
+  const [savingPinSchoolId, setSavingPinSchoolId] = useState<string | null>(null);
 
   // New School Admin form
   const [adminSchoolId, setAdminSchoolId] = useState("");
@@ -110,6 +114,7 @@ export default function SuperAdminDashboardPage() {
         name: schoolName,
         education_level: eduLevel,
         city,
+        kiosk_exit_pin: initialKioskPin,
       }),
     });
     const data = await res.json();
@@ -121,7 +126,36 @@ export default function SuperAdminDashboardPage() {
     setSchoolCode("");
     setSchoolName("");
     setCity("");
+    setInitialKioskPin("CBT2026");
     loadAll();
+  }
+
+  async function handleSaveSchoolKioskPin(targetSchoolId: string) {
+    setSavingPinSchoolId(targetSchoolId);
+    try {
+      const res = await fetch("/api/admin/academic", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          entity: "school_kiosk_settings",
+          schoolId: targetSchoolId,
+          payload: { kiosk_exit_pin: editingPinValue },
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        toast.error(data.error || "Gagal memperbarui PIN Kiosk sekolah");
+        return;
+      }
+      toast.success("PIN Kiosk sekolah berhasil diperbarui.");
+      setEditingPinSchoolId(null);
+      setEditingPinValue("");
+      await loadAll();
+    } catch {
+      toast.error("Koneksi gagal saat menyimpan PIN Kiosk sekolah.");
+    } finally {
+      setSavingPinSchoolId(null);
+    }
   }
 
   function handleSchoolDeleted(deletedId: string) {
@@ -282,7 +316,7 @@ export default function SuperAdminDashboardPage() {
                   onChange={(e) => setSchoolName(e.target.value)}
                 />
               </div>
-              <div className="space-y-1 sm:col-span-2">
+              <div className="space-y-1">
                 <Label>Kota / Kabupaten</Label>
                 <Input
                   placeholder="Jakarta Pusat"
@@ -290,12 +324,23 @@ export default function SuperAdminDashboardPage() {
                   onChange={(e) => setCity(e.target.value)}
                 />
               </div>
+              <div className="space-y-1">
+                <Label>PIN Pengawas Kiosk APK</Label>
+                <Input
+                  required
+                  minLength={4}
+                  maxLength={32}
+                  placeholder="CBT2026"
+                  value={initialKioskPin}
+                  onChange={(e) => setInitialKioskPin(e.target.value)}
+                />
+              </div>
               <Button type="submit" className="sm:col-span-2">
                 <Plus className="h-4 w-4" /> Simpan Sekolah
               </Button>
             </form>
 
-            <div className="max-h-56 space-y-2 overflow-y-auto border-t border-slate-100 pt-3">
+            <div className="max-h-72 space-y-2 overflow-y-auto border-t border-slate-100 pt-3">
               {schools.length === 0 ? (
                 <p className="py-4 text-center text-xs text-slate-500">
                   Belum ada sekolah terdaftar.
@@ -304,27 +349,71 @@ export default function SuperAdminDashboardPage() {
                 schools.map((s) => (
                   <div
                     key={s.id}
-                    className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 p-2.5 text-xs"
+                    className="space-y-2 rounded-lg border border-slate-200 p-2.5 text-xs"
                   >
-                    <div className="min-w-0 flex-1">
-                      <p className="truncate font-semibold text-slate-900">
-                        {s.name} ({s.code})
-                      </p>
-                      <p className="text-slate-500">
-                        {s.education_level} • {s.city || "-"}
-                      </p>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="min-w-0 flex-1">
+                        <p className="truncate font-semibold text-slate-900">
+                          {s.name} ({s.code})
+                        </p>
+                        <p className="text-slate-500">
+                          {s.education_level} • {s.city || "-"} • PIN Kiosk:{" "}
+                          <span className="font-mono font-semibold text-blue-900">
+                            {s.kiosk_exit_pin || "CBT2026"}
+                          </span>
+                        </p>
+                      </div>
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        <Badge variant={s.status === "active" ? "success" : "danger"}>
+                          {s.status}
+                        </Badge>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          onClick={() => {
+                            if (editingPinSchoolId === s.id) {
+                              setEditingPinSchoolId(null);
+                            } else {
+                              setEditingPinSchoolId(s.id);
+                              setEditingPinValue(s.kiosk_exit_pin || "CBT2026");
+                            }
+                          }}
+                        >
+                          <KeyRound className="h-3.5 w-3.5" /> PIN
+                        </Button>
+                        <DeleteSchoolButton
+                          schoolId={s.id}
+                          schoolCode={s.code}
+                          schoolName={s.name}
+                          onDeleted={handleSchoolDeleted}
+                        />
+                      </div>
                     </div>
-                    <div className="flex shrink-0 items-center gap-2">
-                      <Badge variant={s.status === "active" ? "success" : "danger"}>
-                        {s.status}
-                      </Badge>
-                      <DeleteSchoolButton
-                        schoolId={s.id}
-                        schoolCode={s.code}
-                        schoolName={s.name}
-                        onDeleted={handleSchoolDeleted}
-                      />
-                    </div>
+                    {editingPinSchoolId === s.id && (
+                      <div className="flex flex-wrap items-center gap-2 rounded-md bg-slate-50 p-2">
+                        <Input
+                          value={editingPinValue}
+                          maxLength={32}
+                          placeholder="PIN Kiosk (4–32 karakter)"
+                          className="h-8 min-w-[160px] flex-1 bg-white text-xs"
+                          onChange={(e) => setEditingPinValue(e.target.value)}
+                        />
+                        <Button
+                          type="button"
+                          size="sm"
+                          disabled={savingPinSchoolId === s.id}
+                          onClick={() => void handleSaveSchoolKioskPin(s.id)}
+                        >
+                          {savingPinSchoolId === s.id ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <Save className="h-3.5 w-3.5" />
+                          )}
+                          Simpan PIN
+                        </Button>
+                      </div>
+                    )}
                   </div>
                 ))
               )}

@@ -3,7 +3,7 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { toast } from "sonner";
-import { Building2, Loader2, Plus, Save, Trash2, Upload } from "lucide-react";
+import { Building2, Eye, EyeOff, KeyRound, Loader2, Plus, Save, Trash2, Upload } from "lucide-react";
 import { SchoolLogo } from "@/components/branding/app-logo";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -72,6 +72,9 @@ export default function SchoolDataManagementPage() {
 
   const [subjCode, setSubjCode] = useState("");
   const [subjName, setSubjName] = useState("");
+  const [kioskPin, setKioskPin] = useState("CBT2026");
+  const [showKioskPin, setShowKioskPin] = useState(false);
+  const [savingKioskPin, setSavingKioskPin] = useState(false);
 
   interface DeleteTarget {
     entity: DeletableAcademicEntity;
@@ -94,6 +97,9 @@ export default function SchoolDataManagementPage() {
       }
       setSchool(data.school);
       setSettings(data.settings);
+      if (data.kioskSettings?.kiosk_exit_pin) {
+        setKioskPin(data.kioskSettings.kiosk_exit_pin);
+      }
       setAcademicYears(data.academicYears || []);
       setSemesters(data.semesters || []);
       setClasses(data.classes || []);
@@ -418,6 +424,67 @@ export default function SchoolDataManagementPage() {
               >
                 <Save className="h-4 w-4" /> Simpan Kebijakan
               </Button>
+
+              <div className="mt-4 space-y-2 rounded-xl border border-blue-200 bg-blue-50/60 p-3.5">
+                <div className="flex items-center gap-2 text-xs font-bold text-blue-950">
+                  <KeyRound className="h-4 w-4 text-blue-800" />
+                  PIN Pengawas Kiosk APK (Android)
+                </div>
+                <p className="text-[11px] leading-relaxed text-slate-600">
+                  Khusus Admin Sekolah: PIN ini dipakai Pengawas ruang untuk membuka blokir
+                  sematan atau keluar dari aplikasi Android CBT sebelum ujian selesai. Tiap
+                  sekolah dapat mengatur PIN sendiri tanpa mengganti file APK.
+                </p>
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  <div className="relative min-w-[200px] flex-1">
+                    <Input
+                      type={showKioskPin ? "text" : "password"}
+                      value={kioskPin}
+                      maxLength={32}
+                      placeholder="Contoh: SMAN10-2026"
+                      className="bg-white pr-9"
+                      onChange={(e) => setKioskPin(e.target.value)}
+                    />
+                    <button
+                      type="button"
+                      aria-label={showKioskPin ? "Sembunyikan PIN Kiosk" : "Lihat PIN Kiosk"}
+                      onClick={() => setShowKioskPin((prev) => !prev)}
+                      className="absolute inset-y-0 right-2 flex items-center text-slate-500 hover:text-slate-800"
+                    >
+                      {showKioskPin ? (
+                        <EyeOff className="h-4 w-4" />
+                      ) : (
+                        <Eye className="h-4 w-4" />
+                      )}
+                    </button>
+                  </div>
+                  <Button
+                    type="button"
+                    size="sm"
+                    disabled={savingKioskPin}
+                    onClick={async () => {
+                      setSavingKioskPin(true);
+                      try {
+                        await saveEntity("school_kiosk_settings", {
+                          kiosk_exit_pin: kioskPin,
+                        });
+                      } finally {
+                        setSavingKioskPin(false);
+                      }
+                    }}
+                  >
+                    {savingKioskPin ? (
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                    ) : (
+                      <Save className="h-4 w-4" />
+                    )}
+                    Simpan PIN Kiosk
+                  </Button>
+                </div>
+                <p className="text-[11px] text-slate-500">
+                  Panjang 4–32 karakter, huruf/angka/simbol standar, tanpa spasi.
+                </p>
+              </div>
             </CardContent>
           </Card>
         )}

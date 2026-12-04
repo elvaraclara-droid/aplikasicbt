@@ -9,6 +9,10 @@ import {
   type AcademicQueryClient,
 } from "@/lib/academic/deletion-guard";
 import { getSchoolLogoPublicUrl } from "@/lib/schools/logo";
+import {
+  DEFAULT_KIOSK_EXIT_PIN,
+  validateKioskPinFormat,
+} from "@/lib/security/kiosk-pin";
 
 export async function GET(request: NextRequest) {
   const auth = await requireRoleApi(["school_admin", "teacher", "supervisor", "super_admin"]);
@@ -23,6 +27,7 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({ error: "school_id diperlukan" }, { status: 400 });
   }
 
+  const canManageKioskPin = ["school_admin", "super_admin"].includes(auth.ctx.profile.role);
   const admin = createSupabaseAdminClient();
   const [
     { data: school },
@@ -31,6 +36,7 @@ export async function GET(request: NextRequest) {
     { data: semesters },
     { data: classes },
     { data: subjects },
+    kioskRes,
   ] = await Promise.all([
     admin.from("schools").select("*").eq("id", schoolId).single(),
     admin.from("school_settings").select("*").eq("school_id", schoolId).maybeSingle(),
@@ -38,6 +44,13 @@ export async function GET(request: NextRequest) {
     admin.from("semesters").select("*").eq("school_id", schoolId).order("start_date", { ascending: false }),
     admin.from("classes").select("*").eq("school_id", schoolId).order("grade_level").order("name"),
     admin.from("subjects").select("*").eq("school_id", schoolId).order("name"),
+    canManageKioskPin
+      ? admin
+          .from("school_kiosk_settings")
+          .select("kiosk_exit_pin, updated_at")
+          .eq("school_id", schoolId)
+          .maybeSingle()
+      : Promise.resolve({ data: null }),
   ]);
 
   return NextResponse.json({
@@ -45,6 +58,12 @@ export async function GET(request: NextRequest) {
       ? { ...school, logo_url: getSchoolLogoPublicUrl(school.logo_path) }
       : null,
     settings,
+    kioskSettings: canManageKioskPin
+      ? {
+          kiosk_exit_pin: kioskRes.data?.kiosk_exit_pin || DEFAULT_KIOSK_EXIT_PIN,
+          updated_at: kioskRes.data?.updated_at || null,
+        }
+      : null,
     academicYears: academicYears || [],
     semesters: semesters || [],
     classes: classes || [],
@@ -53,7 +72,15 @@ export async function GET(request: NextRequest) {
 }
 
 const academicActionSchema = z.object({
-  entity: z.enum(["academic_year", "semester", "class", "subject", "school_settings", "school_profile"]),
+  entity: z.enum([
+    "academic_year",
+    "semester",
+    "class",
+    "subject",
+    "school_settings",
+    "school_kiosk_settings",
+    "school_profile",
+  ]),
   schoolId: z.string().uuid().optional(),
   payload: z.record(z.unknown()),
 });
@@ -238,6 +265,52 @@ export async function POST(request: NextRequest) {
       actorRole: auth.ctx.profile.role,
       action: "SCHOOL_SETTINGS_UPDATED",
       entityType: "school_settings",
+      entityId: schoolId,
+    });
+    return NextResponse.json({ item: data });
+  }
+
+  if (entity === "school_kiosk_settings") {
+    const schema = z.object({
+      kiosk_exit_pin: z.string().min(1).max(64),
+    });
+    const vParsed = schema.safeParse(payload);
+    if (!vParsed.success) {
+      return NextResponse.json(
+        { error: "PIN Pengawas Kiosk wajib diisi." },
+        { status: 400 }
+      );
+    }
+
+    const pinCheck = validateKioskPinFormat(vParsed.data.kiosk_exit_pin);
+    if (!pinCheck.valid) {
+      return NextResponse.json(
+        { error: pinCheck.error || "Format PIN Pengawas Kiosk tidak valid." },
+        { status: 400 }
+      );
+    }
+
+    const { data, error } = await admin
+      .from("school_kiosk_settings")
+      .upsert(
+        {
+          school_id: schoolId,
+          kiosk_exit_pin: pinCheck.normalized,
+          updated_by: auth.ctx.userId,
+        },
+        { onConflict: "school_id" }
+      )
+      .select("school_id, kiosk_exit_pin, updated_at")
+      .single();
+
+    if (error) return NextResponse.json({ error: error.message }, { status: 400 });
+
+    await recordAuditLog({
+      schoolId,
+      actorId: auth.ctx.userId,
+      actorRole: auth.ctx.profile.role,
+      action: "SCHOOL_KIOSK_PIN_UPDATED",
+      entityType: "school_kiosk_settings",
       entityId: schoolId,
     });
     return NextResponse.json({ item: data });

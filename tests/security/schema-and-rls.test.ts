@@ -6,6 +6,7 @@ const REQUIRED_TABLES = [
   "profiles",
   "schools",
   "school_settings",
+  "school_kiosk_settings",
   "academic_years",
   "semesters",
   "classes",
@@ -118,5 +119,16 @@ describe("Supabase Migration Schema & RLS Completeness", () => {
       "REVOKE ALL ON FUNCTION public.save_student_answers_batch(\n  UUID, UUID, UUID, UUID, UUID, JSONB, UUID\n) FROM PUBLIC, anon, authenticated;"
     );
     expect(batchSql).toContain("TO service_role;");
+  });
+
+  it("isolates school_kiosk_settings from students, teachers, supervisors, and anon", () => {
+    const kioskSql = fs.readFileSync(
+      path.join(migrationsDir, "0015_school_kiosk_settings.sql"),
+      "utf8"
+    );
+    expect(kioskSql).toContain("REVOKE ALL ON TABLE public.school_kiosk_settings FROM anon;");
+    expect(kioskSql).toContain("private.is_super_admin()");
+    expect(kioskSql).toContain("private.is_school_admin_of(school_id)");
+    expect(kioskSql).not.toContain("current_school_id()");
   });
 });

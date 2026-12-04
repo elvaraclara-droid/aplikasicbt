@@ -242,6 +242,20 @@ export default function StudentExamPage() {
     attemptStatus !== "SUBMITTED" &&
     attemptStatus !== "TERMINATED";
 
+  // Expose tamper-safe lifecycle state attribute on <html> for Android Kiosk WebView integration
+  useEffect(() => {
+    let state = "ACTIVE";
+    if (loading) state = "LOADING";
+    else if (attemptStatus === "SUBMITTED" || Boolean(submittedInfo)) state = "SUBMITTED";
+    else if (attemptStatus === "TERMINATED") state = "TERMINATED";
+    else if (Boolean(loadError)) state = "ERROR";
+
+    document.documentElement.dataset.cbtExamState = state;
+    return () => {
+      delete document.documentElement.dataset.cbtExamState;
+    };
+  }, [attemptStatus, loadError, loading, submittedInfo]);
+
   // Hold browser Back button and warn before leaving while exam is actively running
   useEffect(() => {
     if (!examInProgress) return;

@@ -3,6 +3,10 @@ import { z } from "zod";
 import { requireRoleApi } from "@/lib/auth/session";
 import { createSupabaseAdminClient } from "@/lib/supabase/admin";
 import { recordAuditLog } from "@/lib/security/audit";
+import {
+  DEFAULT_KIOSK_EXIT_PIN,
+  validateKioskPinFormat,
+} from "@/lib/security/kiosk-pin";
 
 export async function GET() {
   const auth = await requireRoleApi(["super_admin"]);
@@ -11,12 +15,14 @@ export async function GET() {
   const admin = createSupabaseAdminClient();
   const [
     { data: schools },
+    { data: kioskRows },
     { count: totalUsers },
     { count: totalStudents },
     { count: totalExams },
     { count: activeAttempts },
   ] = await Promise.all([
     admin.from("schools").select("*").order("created_at", { ascending: false }),
+    admin.from("school_kiosk_settings").select("school_id, kiosk_exit_pin"),
     admin.from("profiles").select("id", { head: true, count: "exact" }),
     admin.from("students").select("id", { head: true, count: "exact" }),
     admin.from("exams").select("id", { head: true, count: "exact" }),
@@ -26,8 +32,15 @@ export async function GET() {
       .in("status", ["NORMAL", "WARNING", "NEEDS_REVIEW", "RESUMED"]),
   ]);
 
+  const pinBySchool = new Map(
+    (kioskRows || []).map((row) => [row.school_id, row.kiosk_exit_pin])
+  );
+
   return NextResponse.json({
-    schools: schools || [],
+    schools: (schools || []).map((s) => ({
+      ...s,
+      kiosk_exit_pin: pinBySchool.get(s.id) || DEFAULT_KIOSK_EXIT_PIN,
+    })),
     stats: {
       totalSchools: schools?.length || 0,
       totalUsers: totalUsers || 0,
@@ -48,6 +61,7 @@ const createSchoolSchema = z.object({
   province: z.string().max(120).optional().nullable(),
   phone: z.string().max(32).optional().nullable(),
   email: z.string().email().optional().or(z.literal("")),
+  kiosk_exit_pin: z.string().max(64).optional(),
 });
 
 export async function POST(request: NextRequest) {
@@ -63,13 +77,28 @@ export async function POST(request: NextRequest) {
     );
   }
 
+  let initialKioskPin = DEFAULT_KIOSK_EXIT_PIN;
+  if (parsed.data.kiosk_exit_pin && parsed.data.kiosk_exit_pin.trim().length > 0) {
+    const pinCheck = validateKioskPinFormat(parsed.data.kiosk_exit_pin);
+    if (!pinCheck.valid) {
+      return NextResponse.json(
+        { error: pinCheck.error || "Format PIN Pengawas Kiosk tidak valid." },
+        { status: 400 }
+      );
+    }
+    initialKioskPin = pinCheck.normalized;
+  }
+
+  const { kiosk_exit_pin: _ignoredPin, ...schoolPayload } = parsed.data;
+  void _ignoredPin;
+
   const admin = createSupabaseAdminClient();
   const { data: school, error } = await admin
     .from("schools")
     .insert({
-      ...parsed.data,
-      code: parsed.data.code.toUpperCase(),
-      email: parsed.data.email || null,
+      ...schoolPayload,
+      code: schoolPayload.code.toUpperCase(),
+      email: schoolPayload.email || null,
       created_by: auth.ctx.userId,
       updated_by: auth.ctx.userId,
     })
@@ -83,11 +112,19 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  await admin.from("school_settings").insert({
-    school_id: school.id,
-    created_by: auth.ctx.userId,
-    updated_by: auth.ctx.userId,
-  });
+  await Promise.all([
+    admin.from("school_settings").insert({
+      school_id: school.id,
+      created_by: auth.ctx.userId,
+      updated_by: auth.ctx.userId,
+    }),
+    admin.from("school_kiosk_settings").insert({
+      school_id: school.id,
+      kiosk_exit_pin: initialKioskPin,
+      created_by: auth.ctx.userId,
+      updated_by: auth.ctx.userId,
+    }),
+  ]);
 
   await recordAuditLog({
     schoolId: school.id,
